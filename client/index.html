@@ -96,9 +96,15 @@
       <section class="messages" id="messages"></section>
 
       <footer class="composer-wrap">
-        <div class="composer">
+        <div class="composer" id="composer">
+          <div class="attach-list hidden" id="attachList" aria-live="polite"></div>
           <textarea id="input" rows="1" placeholder="Опиши ситуацию или задай вопрос… (Enter — отправить, Shift+Enter — перенос)"></textarea>
           <div class="composer-actions">
+            <button class="btn btn-outline btn-attach" id="attachBtn" title="Прикрепить файл: JSON, TXT, MD, CSV, LOG и другие текстовые (до 3 файлов)" aria-label="Прикрепить файл">
+              <span class="ico">📎</span><span class="attach-label">Файл</span>
+            </button>
+            <input type="file" id="fileInput" multiple hidden
+                   accept=".json,.txt,.md,.markdown,.csv,.tsv,.log,.xml,.yaml,.yml,.ini,.toml,.html,.htm,.sql,.py,.js,.ts,application/json,text/*" />
             <button class="btn btn-outline" id="openAnalysisBtn" title="Вставить переписку для стратегического разбора">
               <span class="ico">✉</span> Вставить переписку
             </button>

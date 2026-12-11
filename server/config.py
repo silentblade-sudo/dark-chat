@@ -92,4 +92,10 @@ TTS_VOICE: str = os.getenv("TTS_VOICE", "en-US-AvaMultilingualNeural").strip()
 TTS_PITCH: str = os.getenv("TTS_PITCH", "+22Hz").strip()
 TTS_RATE: str = os.getenv("TTS_RATE", "+4%").strip()
 
+# ── Прикреплённые файлы ──
+ATTACH_MAX_FILES: int = int(os.getenv("ATTACH_MAX_FILES", "3"))
+ATTACH_MAX_CHARS: int = int(os.getenv("ATTACH_MAX_CHARS", "100000"))          # один файл, сохраняется в БД
+ATTACH_MAX_TOTAL_CHARS: int = int(os.getenv("ATTACH_MAX_TOTAL_CHARS", "200000"))  # все файлы сообщения
+# доля окна модели, которую файлы одного сообщения могут занять в контексте (остальное — промпт, история, ответ)
+ATTACH_CONTEXT_SHARE: float = float(os.getenv("ATTACH_CONTEXT_SHARE", "0.45"))
 CLIENT_DIR: Path = BASE_DIR / "client"

@@ -488,3 +488,38 @@ input[type="range"] { width: 100%; accent-color: var(--red); }
 .access-btn { width: 100%; }
 .control-voice select { max-width: 170px; }
 @media (max-width: 720px) { .control-voice select { max-width: 120px; } }
+
+/* ── прикреплённые файлы ── */
+.attach-list { display: flex; flex-wrap: wrap; gap: 6px; padding: 2px 2px 8px; }
+.attach-chip {
+  display: inline-flex; align-items: center; gap: 7px; max-width: 100%;
+  padding: 5px 8px 5px 9px; border-radius: 9px; font-size: 12.5px; line-height: 1.2;
+  background: var(--panel-3); border: 1px solid var(--border-2); color: var(--silver-hi);
+}
+.attach-chip.attach-bad { border-color: #a16207; background: rgba(161, 98, 7, .12); }
+.attach-ico { font: 600 11px/1 var(--font-mono); color: var(--red-hi); min-width: 16px; text-align: center; }
+.attach-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 220px; }
+.attach-meta { color: var(--muted); white-space: nowrap; }
+.attach-bad .attach-meta { color: #eab308; }
+.attach-remove {
+  border: 0; background: transparent; color: var(--muted); cursor: pointer; font-size: 12px;
+  width: 22px; height: 22px; border-radius: 6px; display: grid; place-items: center;
+}
+.attach-remove:hover { color: var(--red-hi); background: rgba(220, 38, 38, .12); }
+.btn-attach.active { border-color: var(--red-dim); color: var(--silver-hi); }
+.composer.drag-over { border-color: var(--red); box-shadow: 0 0 0 3px var(--red-glow); }
+.msg-files { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; margin: 4px 0 6px; }
+.msg-file { max-width: 100%; }
+.msg-file summary { list-style: none; cursor: pointer; }
+.msg-file summary::-webkit-details-marker { display: none; }
+.msg-file summary .attach-chip::after { content: '▾'; color: var(--muted); margin-left: 2px; }
+.msg-file[open] summary .attach-chip::after { content: '▴'; }
+.msg-file-body {
+  margin: 6px 0 0; max-height: 320px; overflow: auto; padding: 10px 12px; border-radius: 10px;
+  background: var(--bg-2); border: 1px solid var(--border); color: var(--silver);
+  font: 12px/1.5 var(--font-mono); white-space: pre-wrap; word-break: break-word; text-align: left;
+}
+@media (max-width: 720px) {
+  .btn-attach .attach-label { display: none; }
+  .attach-name { max-width: 140px; }
+}

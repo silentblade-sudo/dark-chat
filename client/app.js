@@ -835,6 +835,10 @@ function appendMessage(msg, opts = {}) {
   }
   if (!msg.id) $('.delete', node).classList.add('hidden');
   if (opts.pending) $('.speak', node)?.classList.add('hidden'); // озвучить можно только готовый ответ
+  if (isUser && msg.attachments?.length) {
+    renderMessageFiles(node, msg.attachments);
+    if (!(msg.content || '').trim()) $('.msg-content-wrap', node).classList.add('hidden');
+  }
   el.messages.appendChild(node);
   return node;
 }
@@ -914,7 +918,8 @@ async function runStream(url, body, opts) {
   setStreamingUI(true);
   stopSpeech(); // новый вопрос — старая озвучка больше не нужна
 
-  const userNode = appendMessage({ role: 'user', content: opts.userText, kind: opts.kind });
+  const userNode = appendMessage({ role: 'user', content: opts.userText, kind: opts.kind,
+                                   attachments: opts.attachments });
   const botNode = appendMessage({ role: 'assistant', content: '' }, { pending: true });
   scrollToBottom(true);
 
@@ -988,6 +993,10 @@ async function runStream(url, body, opts) {
         if (ev.user_message_removed) {
           userNode.remove();
           if (opts.restoreToInput && !el.input.value.trim()) { el.input.value = opts.userText; autosize(); }
+          if (opts.attachments?.length && !state.attachments.length) { // файлы не потерялись
+            state.attachments = opts.attachments;
+            renderAttachList();
+          }
         }
         if (text) {
           finalize();
@@ -1091,16 +1100,20 @@ async function runStream(url, body, opts) {
 
 async function sendMessage() {
   const text = el.input.value.trim();
-  if (!text || state.controller) return;
+  const files = state.attachments;
+  if ((!text && !files.length) || state.controller) return;
   el.input.value = '';
   autosize();
+  state.attachments = [];
+  renderAttachList();
   await runStream('/api/chat/stream', {
     session_id: state.currentId,
     message: text,
+    attachments: files.map(a => ({ name: a.name, ext: a.ext, content: a.content })),
     model: el.modelSelect.value || null,
     preset_id: Number(el.presetSelect.value) || null,
     use_memory: el.useMemory.checked,
-  }, { userText: text, kind: 'chat', restoreToInput: true });
+  }, { userText: text, kind: 'chat', restoreToInput: true, attachments: files });
 }
 
 el.sendBtn.addEventListener('click', sendMessage);
@@ -1118,6 +1131,154 @@ function autosize() {
   el.input.style.height = Math.min(el.input.scrollHeight, 260) + 'px';
 }
 el.input.addEventListener('input', autosize);
+
+/* ─────────────────────── прикреплённые файлы ─────────────────────── */
+
+const ATTACH = {
+  maxFiles: 3,
+  maxBytes: 2 * 1024 * 1024,   // читать больше в браузере нет смысла: сервер всё равно урежет
+  maxChars: 100000,            // столько сервер сохраняет из одного файла
+  exts: ['json', 'txt', 'md', 'markdown', 'csv', 'tsv', 'log', 'xml', 'yaml', 'yml', 'ini', 'toml',
+         'html', 'htm', 'sql', 'py', 'js', 'ts'],
+};
+state.attachments = [];
+
+function fmtSize(n) {
+  if (n < 1024) return `${n} Б`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(n < 10240 ? 1 : 0)} КБ`;
+  return `${(n / 1024 / 1024).toFixed(1)} МБ`;
+}
+
+function fileIcon(ext) {
+  return ext === 'json' ? '{ }' : ['csv', 'tsv'].includes(ext) ? '▦' : ext === 'log' ? '≡' : '¶';
+}
+
+/** Короткое описание структуры JSON: «объект · 12 ключей», «массив · 40 элементов». */
+function jsonSummary(v) {
+  if (Array.isArray(v)) return `массив · ${v.length} элем.`;
+  if (v && typeof v === 'object') return `объект · ${Object.keys(v).length} ключ.`;
+  return typeof v === 'string' ? 'строка' : typeof v;
+}
+
+/** Читает файл как текст и готовит вложение. Для JSON — проверка и красивое форматирование. */
+async function readAttachment(file) {
+  const ext = (file.name.includes('.') ? file.name.split('.').pop() : '').toLowerCase();
+  if (!ATTACH.exts.includes(ext)) {
+    throw new Error(`«${file.name}»: формат .${ext || '?'} не поддерживается. Можно: ${ATTACH.exts.map(e => '.' + e).join(', ')}`);
+  }
+  if (file.size > ATTACH.maxBytes) {
+    throw new Error(`«${file.name}» весит ${fmtSize(file.size)} — максимум ${fmtSize(ATTACH.maxBytes)}.`);
+  }
+  let text = await file.text();
+  if (text.includes('\u0000')) throw new Error(`«${file.name}» похож на бинарный файл, а не на текст.`);
+  if (!text.trim()) throw new Error(`«${file.name}» пустой.`);
+  const item = { name: file.name, ext, size: file.size, content: text, jsonValid: null, summary: '', truncated: false };
+  if (ext === 'json') {
+    try {
+      const data = JSON.parse(text);
+      const pretty = JSON.stringify(data, null, 2);
+      item.content = pretty.length <= ATTACH.maxChars ? pretty : JSON.stringify(data); // большой — компактно
+      item.jsonValid = true;
+      item.summary = jsonSummary(data);
+    } catch (e) {
+      item.jsonValid = false;
+      item.summary = 'невалидный JSON';
+      item.jsonError = e.message;
+    }
+  }
+  if (item.content.length > ATTACH.maxChars) {
+    item.content = item.content.slice(0, ATTACH.maxChars);
+    item.truncated = true;
+  }
+  return item;
+}
+
+async function addFiles(files) {
+  for (const file of files) {
+    if (state.attachments.length >= ATTACH.maxFiles) {
+      toast(`Можно прикрепить не больше ${ATTACH.maxFiles} файлов`, 'error');
+      break;
+    }
+    try {
+      const item = await readAttachment(file);
+      state.attachments.push(item);
+      if (item.jsonValid === false) {
+        darkAlert('JSON с ошибкой',
+          `В «${item.name}» ошибка синтаксиса JSON: ${item.jsonError}. ` +
+          'Файл можно отправить как обычный текст — DARK увидит его как есть. Если он не нужен, убери его крестиком.',
+          { icon: '⚠' });
+      } else if (item.truncated) {
+        toast(`«${item.name}» длинный: отправится первые ${ATTACH.maxChars.toLocaleString('ru')} символов`);
+      }
+    } catch (e) {
+      toast(e.message, 'error');
+    }
+  }
+  renderAttachList();
+}
+
+function attachChip(a, { removable = false, index = 0 } = {}) {
+  const ok = a.jsonValid ?? a.json_valid;
+  const meta = [a.size ? fmtSize(a.size) : (a.chars ? `${a.chars.toLocaleString('ru')} симв.` : ''),
+    a.summary || (a.ext === 'json' ? (ok ? 'JSON' : 'невалидный JSON') : a.ext?.toUpperCase())]
+    .filter(Boolean).join(' · ');
+  const bad = a.ext === 'json' && ok === false;
+  return `<span class="attach-chip${bad ? ' attach-bad' : ''}" data-index="${index}"
+      title="${escapeHtml(a.name)}${bad ? ' — отправится как текст' : ''}">
+    <span class="attach-ico">${fileIcon(a.ext)}</span>
+    <span class="attach-name">${escapeHtml(a.name)}</span>
+    <span class="attach-meta">${escapeHtml(meta)}${a.truncated ? ' · урезан' : ''}</span>
+    ${removable ? `<button type="button" class="attach-remove" data-index="${index}" title="Убрать файл" aria-label="Убрать файл ${escapeHtml(a.name)}">✕</button>` : ''}
+  </span>`;
+}
+
+function renderAttachList() {
+  const list = $('#attachList');
+  list.innerHTML = state.attachments.map((a, i) => attachChip(a, { removable: true, index: i })).join('');
+  list.classList.toggle('hidden', !state.attachments.length);
+  $('#attachBtn').classList.toggle('active', state.attachments.length > 0);
+}
+
+$('#attachBtn').addEventListener('click', () => $('#fileInput').click());
+$('#fileInput').addEventListener('change', async e => {
+  await addFiles([...e.target.files]);
+  e.target.value = ''; // тот же файл можно выбрать ещё раз
+});
+$('#attachList').addEventListener('click', e => {
+  const btn = e.target.closest('.attach-remove');
+  if (!btn) return;
+  state.attachments.splice(Number(btn.dataset.index), 1);
+  renderAttachList();
+  el.input.focus();
+});
+// перетаскивание файлов на поле ввода
+const composerEl = $('#composer');
+['dragenter', 'dragover'].forEach(t => composerEl.addEventListener(t, e => {
+  if ([...(e.dataTransfer?.types || [])].includes('Files')) { e.preventDefault(); composerEl.classList.add('drag-over'); }
+}));
+['dragleave', 'drop'].forEach(t => composerEl.addEventListener(t, () => composerEl.classList.remove('drag-over')));
+composerEl.addEventListener('drop', e => {
+  if (!e.dataTransfer?.files?.length) return;
+  e.preventDefault();
+  addFiles([...e.dataTransfer.files]);
+});
+
+/** Файлы в сообщении чата: бейдж + раскрываемый просмотр содержимого. */
+function renderMessageFiles(node, files) {
+  if (!files?.length) return;
+  const box = document.createElement('div');
+  box.className = 'msg-files';
+  files.forEach((a, i) => {
+    const d = document.createElement('details');
+    d.className = 'msg-file';
+    d.innerHTML = `<summary>${attachChip(a, { index: i })}</summary><pre class="msg-file-body"></pre>`;
+    const body = a.content || '';
+    // показываем начало: целиком длинный файл тормозил бы чат
+    $('pre', d).textContent = body.length > 6000 ? body.slice(0, 6000) + '\n…' : body;
+    box.appendChild(d);
+  });
+  $('.msg-body', node).insertBefore(box, $('.msg-content-wrap', node));
+}
 
 /* ─────────────────────── модалки (общее) ─────────────────────── */
 

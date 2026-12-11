@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import sqlite3
 import uuid
 from contextlib import contextmanager
@@ -43,6 +44,7 @@ CREATE TABLE IF NOT EXISTS messages (
     content    TEXT NOT NULL,
     kind       TEXT NOT NULL DEFAULT 'chat',
     model      TEXT,
+    attachments TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id);
@@ -84,11 +86,19 @@ def get_conn() -> Iterator[sqlite3.Connection]:
 
 
 def _row(row: Optional[sqlite3.Row]) -> Optional[dict[str, Any]]:
-    return dict(row) if row is not None else None
+    if row is None:
+        return None
+    item = dict(row)
+    if "attachments" in item:  # у сообщений: JSON-список прикреплённых файлов
+        try:
+            item["attachments"] = json.loads(item["attachments"]) if item["attachments"] else []
+        except ValueError:
+            item["attachments"] = []
+    return item
 
 
 def _rows(rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
-    return [dict(r) for r in rows]
+    return [_row(r) for r in rows]
 
 
 def _bools(item: Optional[dict[str, Any]], *keys: str) -> Optional[dict[str, Any]]:
@@ -108,6 +118,7 @@ def init_db() -> None:
         conn.execute("PRAGMA journal_mode = WAL")
         conn.executescript(SCHEMA)
         _migrate_session_summary(conn)
+        _migrate_message_attachments(conn)
         ts = now()
         for p in DEFAULT_PRESETS:
             exists = conn.execute("SELECT 1 FROM presets WHERE slug = ?", (p["slug"],)).fetchone()
@@ -141,6 +152,13 @@ def _migrate_session_summary(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE sessions ADD COLUMN chat_summary TEXT NOT NULL DEFAULT ''")
     if "summary_upto" not in cols:
         conn.execute("ALTER TABLE sessions ADD COLUMN summary_upto INTEGER NOT NULL DEFAULT 0")
+
+
+def _migrate_message_attachments(conn: sqlite3.Connection) -> None:
+    """Добавляет к старой таблице messages поле для прикреплённых файлов."""
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
+    if "attachments" not in cols:
+        conn.execute("ALTER TABLE messages ADD COLUMN attachments TEXT NOT NULL DEFAULT ''")
 
 
 def _prompt_hash(text: str) -> str:
@@ -328,12 +346,14 @@ def delete_session(session_id: str) -> bool:
 # ───────────────────────── messages ─────────────────────────
 
 def add_message(session_id: str, role: str, content: str, kind: str = "chat",
-                model: Optional[str] = None) -> int:
+                model: Optional[str] = None, attachments: Optional[list[dict[str, Any]]] = None) -> int:
     ts = now()
+    att = json.dumps(attachments, ensure_ascii=False) if attachments else ""
     with get_conn() as conn:
         cur = conn.execute(
-            "INSERT INTO messages (session_id, role, content, kind, model, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (session_id, role, content, kind, model, ts),
+            """INSERT INTO messages (session_id, role, content, kind, model, attachments, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (session_id, role, content, kind, model, att, ts),
         )
         conn.execute("UPDATE sessions SET updated_at = ? WHERE id = ?", (ts, session_id))
         return int(cur.lastrowid)

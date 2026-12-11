@@ -21,7 +21,8 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import config, db, llm
+from . import attachments as att_mod, config, db, llm
+from .attachments import Attachment, AttachmentError
 from .memory import CATEGORY_LABELS, format_memory_block, select_memory
 from .speech import clean_for_speech
 from .prompts import (ANALYSIS_INSTRUCTIONS, CASUAL_INSTRUCTIONS, CHAT_SUMMARY_HEADER, CLASSIFY_SYSTEM,
@@ -167,7 +168,8 @@ class MemoryUpdate(BaseModel):
 
 class ChatRequest(BaseModel):
     session_id: Optional[str] = None
-    message: str = Field(min_length=1, max_length=200_000)
+    message: str = Field("", max_length=200_000)
+    attachments: list[Attachment] = Field(default_factory=list, max_length=10)
     model: Optional[str] = None
     preset_id: Optional[int] = None
     use_memory: bool = True
@@ -611,11 +613,27 @@ def _clip_tokens(text: str, max_tokens: int) -> str:
     return f"{text[:head].rstrip()} […] {text[len(text) - (keep - head):].lstrip()}"
 
 
-def _chat_context_block(session_id: str, summary: str, upto: int) -> Optional[str]:
+def _attach_budget(model: Optional[str]) -> int:
+    """Сколько токенов файлы одного сообщения могут занять в контексте этой модели."""
+    window = llm.context_window(model or llm.default_model())
+    return max(300, int((window - config.RESPONSE_RESERVE) * config.ATTACH_CONTEXT_SHARE))
+
+
+def _for_model(msg: dict[str, Any], model: Optional[str]) -> dict[str, Any]:
+    """Копия сообщения, где к словам человека добавлено содержимое прикреплённых файлов."""
+    if not msg.get("attachments"):
+        return msg
+    return {**msg, "content": att_mod.model_text(msg["content"], msg["attachments"], _attach_budget(model),
+                                                 _clip_tokens, _approx_tokens)}
+
+
+def _chat_context_block(session_id: str, summary: str, upto: int,
+                        model: Optional[str] = None) -> Optional[str]:
     if upto <= 0:
         return None
     parts = [CHAT_SUMMARY_HEADER]
     first = db.get_first_user_message(session_id)
+    first = _for_model(first, model) if first else first
     if first and first["id"] <= upto:
         parts.append("Первое сообщение человека в этом чате (дословно):\n«"
                      + _clip_tokens(first["content"].strip(), FIRST_MSG_MAX_TOKENS) + "»")
@@ -630,8 +648,8 @@ def _plan_context(session_id: str, preset: dict[str, Any], use_memory: bool,
     Если хвост не влезает в окно — возвращает в fold самые старые сообщения для сжатия."""
     sess = db.get_session(session_id) or {}
     summary, upto = sess.get("chat_summary") or "", int(sess.get("summary_upto") or 0)
-    history = db.get_messages_after(session_id, upto)
-    ctx_block = _chat_context_block(session_id, summary, upto)
+    history = [_for_model(m, model) for m in db.get_messages_after(session_id, upto)]
+    ctx_block = _chat_context_block(session_id, summary, upto, model)
     system, mem_count = _build_system(preset, [m["content"] for m in history[-4:]],
                                       use_memory, extra, ctx_block, model)
     plan = {"system": system, "history": history, "mem_count": mem_count, "fold": [],
@@ -750,12 +768,13 @@ async def _conversation_mode(text: str, model: str) -> tuple[str, Optional[str],
 def _stream_reply(session: dict[str, Any], preset: dict[str, Any], model: str, user_content: str,
                   kind: str, use_memory: bool, extra_system: Optional[str] = None,
                   temperature: Optional[float] = None, top_p: Optional[float] = None,
-                  title_hint: Optional[str] = None, classify_text: Optional[str] = None) -> StreamingResponse:
+                  title_hint: Optional[str] = None, classify_text: Optional[str] = None,
+                  attachments: Optional[list[dict[str, Any]]] = None) -> StreamingResponse:
     """Сохраняет вопрос и стримит ответ. Всё долгое (классификация переписки, сжатие начала чата,
     ожидание Ollama) идёт внутри стрима: клиент сразу получает события и не висит молча.
     Любая ошибка превращается в SSE-событие error, после которого стрим закрывается."""
     session_id = session["id"]
-    user_msg_id = db.add_message(session_id, "user", user_content, kind=kind)
+    user_msg_id = db.add_message(session_id, "user", user_content, kind=kind, attachments=attachments)
 
     title = session["title"]
     if title == db.DEFAULT_TITLE:
@@ -931,12 +950,21 @@ def _stream_reply(session: dict[str, Any], preset: dict[str, Any], model: str, u
 
 @app.post("/api/chat/stream")
 async def chat_stream(body: ChatRequest) -> StreamingResponse:
-    session, preset, model = _resolve_context(body.session_id, body.model, body.preset_id)
     message = body.message.strip()
-    # переписка, вставленная прямо в чат: в стриме сначала определяем, бытовуха это или конфликт
+    try:
+        files = att_mod.normalize(body.attachments)
+    except AttachmentError as e:
+        raise HTTPException(422, str(e))
+    if not message and not files:
+        raise HTTPException(422, "Пустое сообщение")
+    session, preset, model = _resolve_context(body.session_id, body.model, body.preset_id)
+    # переписка, вставленная прямо в чат (или прикреплённая текстом): сначала определяем, бытовуха это или конфликт
+    probe = message + "\n\n" + "\n\n".join(f["content"][:20000] for f in files if f["ext"] in ("txt", "log", "md"))
+    hint = message or ("Файл: " + ", ".join(f["name"] for f in files))
     return _stream_reply(session, preset, model, message, kind="chat", use_memory=body.use_memory,
-                         temperature=body.temperature, top_p=body.top_p,
-                         classify_text=message if looks_like_conversation(message) else None)
+                         temperature=body.temperature, top_p=body.top_p, title_hint=hint,
+                         classify_text=probe.strip() if looks_like_conversation(probe) else None,
+                         attachments=files)
 
 
 @app.post("/api/analyze/stream")
