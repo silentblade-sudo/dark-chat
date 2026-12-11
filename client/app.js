@@ -13,7 +13,6 @@ const LS = {
   autoSpeak: 'dark.autoSpeak',
   lastSession: 'dark.lastSession',
   accessCode: 'dark.accessCode',
-  ttsVoice: 'dark.ttsVoice',
 };
 
 const state = {
@@ -270,70 +269,44 @@ function requireAccess(force = false) {
   return accessPromise;
 }
 
-/* ─────────────────────── мрачная озвучка (Web Speech API) ─────────────────────── */
+/* ─────────────── озвучка: единственный «ласковый аниме-голос» (edge-tts через /api/tts) ─────────────── */
 
 const TTS = {
-  supported: 'speechSynthesis' in window && 'SpeechSynthesisUtterance' in window,
-  voice: null,
+  available: false, // есть ли edge-tts на сервере
   node: null,       // сообщение, которое сейчас читается
   token: 0,         // номер текущего чтения: старые очереди после отмены игнорируются
-  warnedNoRu: false,
-  // нейроголоса edge-tts (через сервер /api/tts) — работают в любом браузере и на сервере без Windows
-  edgeAvailable: false,
-  engineVoice: 'browser',   // id голоса edge-tts или 'browser' (Web Speech API, «мрачный»)
   audio: null,
   audioStop: null,
 };
 
-// низко и медленно — жутковато, но разборчиво
-const DARK_VOICE = { pitch: 0.7, rate: 0.82, volume: 1 };
-
-function getVoicesAsync(timeout = 1500) {
-  return new Promise(resolve => {
-    const now = speechSynthesis.getVoices();
-    if (now.length) return resolve(now);
-    let finished = false;
-    const done = () => {
-      if (finished) return;
-      finished = true;
-      speechSynthesis.removeEventListener('voiceschanged', done);
-      resolve(speechSynthesis.getVoices());
-    };
-    speechSynthesis.addEventListener('voiceschanged', done);
-    setTimeout(done, timeout); // голоса так и не пришли
-  });
-}
-
-/** Русский мужской (обычно ниже) голос, если есть; иначе — лучший из доступных. */
-function pickDarkVoice(voices) {
-  const male = /(pavel|dmitr|maxim|yuri|ivan|alexand|ichiro|david|mark|george|guy|male|павел|дмитр|максим|юри|иван|муж)/i;
-  const female = /(irina|svetlana|ekaterina|katya|milena|daria|dariya|alena|female|ирин|светлан|екатер|милен|дарь|алён|жен)/i;
-  let best = null;
-  let bestScore = -Infinity;
-  for (const v of voices) {
-    let score = 0;
-    if ((v.lang || '').toLowerCase().startsWith('ru')) score += 100;
-    if (male.test(v.name)) score += 20;
-    if (female.test(v.name)) score -= 10;
-    if (v.localService) score += 3; // локальный голос не зависит от интернета
-    if (score > bestScore) { best = v; bestScore = score; }
+/** Отделяет первую строку, если это название/заголовок: «# …» или целиком жирная строка «**…**». */
+function stripSpeechTitle(md) {
+  const lines = md.replace(/^\s*\n/, '').split('\n');
+  if (lines.length > 1) {
+    const first = lines[0].trim();
+    if (/^#{1,6}\s+\S/.test(first) || /^(\*\*|__)[^*_\n]{1,120}\1:?$/.test(first)) return lines.slice(1).join('\n');
   }
-  return best;
+  return md;
 }
 
-/** Убирает markdown, код, ссылки, эмодзи и служебные знаки — остаётся чистая речь. */
+/** Готовит копию ответа к озвучке: без названия, служебных меток, markdown, ссылок, тегов и эмодзи.
+ *  Само сообщение в чате не меняется. Та же чистка повторяется на сервере (server/speech.py). */
 function cleanForSpeech(md) {
   let t = String(md || '');
+  t = t.replace(/_?\[(?:ответ прерван|ответ не получен)[^\]]*\]_?/gi, ' ');                 // служебные пометки
+  t = stripSpeechTitle(t);
+  t = t.replace(/^\s*(?:DARK(?:\s+(?:Стратег|чат|Strategist))?|Ассистент|Assistant|Ответ|Answer)\s*[:—–-]\s*/i, '');
   t = t.replace(/(`{3,}|~{3,})[\s\S]*?(?:\1|$)/g, '\nФрагмент кода пропущен.\n');
   t = t.replace(/!\[[^\]]*\]\([^)]*\)/g, ' ');
   t = t.replace(/\[([^\]]+)\]\([^)]*\)/g, '$1');
   t = t.replace(/https?:\/\/\S+/g, ' ссылка ');
+  t = t.replace(/<\/?[a-zA-Z][^>]*>/g, ' ');           // html-теги
   t = t.replace(/`([^`]*)`/g, '$1');
   t = t.replace(/^\s{0,3}#{1,6}\s*/gm, '');          // заголовки
   t = t.replace(/^\s*>\s?/gm, '');                     // цитаты
   t = t.replace(/^\s*([-*+•]|\d+[.)])\s+/gm, '');      // маркеры списков
   t = t.replace(/^\s*([-*_]\s*){3,}$/gm, '\n');        // горизонтальные линии
-  t = t.replace(/\*\*|__|~~|\*|_/g, '');               // жирный/курсив
+  t = t.replace(/\*\*|__|~~|\*|(?<!\w)_|_(?!\w)/g, ''); // жирный/курсив
   t = t.replace(/\|/g, ', ');                          // таблицы
   t = t.replace(/[\p{Extended_Pictographic}\u{1F1E6}-\u{1F1FF}️‍⃣]/gu, ''); // эмодзи
   t = t.replace(/[✠☠⛧⚔✉✎⟳★☆◉○■▍➤⧉↺♪→←↑↓]/g, '');
@@ -341,11 +314,12 @@ function cleanForSpeech(md) {
   t = t.replace(/[ \t]+/g, ' ');
   t = t.replace(/\s*\n+\s*/g, '. ');                   // строки → паузы
   t = t.replace(/([.!?…:;,])(\s*\.)+/g, '$1');         // «:.» → «:», «..» → «.»
+  t = t.replace(/\s+([.,!?…:;])/g, '$1');             // «думай .» → «думай.»
   return t.replace(/^[.\s]+/, '').trim();
 }
 
-/** Режет текст на куски до ~220 символов по предложениям: Chrome обрывает длинные фразы. */
-function splitForSpeech(text, max = 220) {
+/** Режет текст на куски по предложениям: следующий кусок синтезируется, пока играет текущий. */
+function splitForSpeech(text, max = 400) {
   const sentences = text.match(/[^.!?…]+[.!?…]*\s*/g) || [text];
   const chunks = [];
   let cur = '';
@@ -369,7 +343,7 @@ function setSpeakingUI(node) {
   $$('.msg.msg-speaking').forEach(n => {
     n.classList.remove('msg-speaking');
     const b = $('.speak', n);
-    if (b) { b.innerHTML = '▶ Озвучить'; b.classList.remove('active'); b.title = 'Озвучить мрачным голосом'; }
+    if (b) { b.innerHTML = '▶ Озвучить'; b.classList.remove('active'); b.title = 'Озвучить'; }
   });
   TTS.node = node;
   if (node && node.isConnected) {
@@ -383,52 +357,43 @@ function setSpeakingUI(node) {
   }
 }
 
-/** Останавливает любую текущую озвучку. */
+/** Останавливает текущую озвучку. */
 function stopSpeech() {
   TTS.token++;
-  if (TTS.supported) speechSynthesis.cancel();
   if (TTS.audio) { TTS.audio.pause(); TTS.audio = null; }
   if (TTS.audioStop) { TTS.audioStop(); TTS.audioStop = null; }
   setSpeakingUI(null);
 }
 
-/** Голоса edge-tts с сервера → селектор «Диктор». */
+/** Диктор один — пресет сервера. Сохранённый раньше выбор голоса из браузера стираем. */
 async function initTtsVoices() {
+  localStorage.removeItem('dark.ttsVoice');
   const sel = $('#ttsVoice');
-  if (!sel) return; // старая закэшированная страница без селектора — останется голос браузера
-  let data = { available: false, voices: [], default: '' };
-  try { data = await api('/api/tts/voices'); } catch { /* сервер без озвучки — останется голос браузера */ }
-  TTS.edgeAvailable = !!data.available;
-  const opts = (data.available ? data.voices : []).map(v =>
-    `<option value="${escapeHtml(v.id)}">${escapeHtml(v.label)}</option>`);
-  opts.push(`<option value="browser">Голос браузера — мрачный (офлайн)</option>`);
-  sel.innerHTML = opts.join('');
-  const saved = localStorage.getItem(LS.ttsVoice);
-  const ids = [...sel.options].map(o => o.value);
-  sel.value = saved && ids.includes(saved) ? saved : (data.available ? data.default : 'browser');
-  if (!ids.includes(sel.value)) sel.value = ids[0];
-  TTS.engineVoice = sel.value;
-  if (TTS.edgeAvailable) el.autoSpeak.disabled = false;
-  sel.addEventListener('change', () => {
-    stopSpeech();
-    TTS.engineVoice = sel.value;
-    localStorage.setItem(LS.ttsVoice, sel.value);
-    toast(sel.value === 'browser' ? 'Озвучка: голос браузера' : `Озвучка: ${sel.selectedOptions[0].textContent}`);
-  });
+  let data = { available: false, voices: [] };
+  try { data = await api('/api/tts/voices'); } catch { /* сервер без озвучки */ }
+  TTS.available = !!data.available;
+  if (!sel) return;
+  const v = (data.voices || [])[0];
+  sel.innerHTML = v ? `<option value="${escapeHtml(v.id)}">${escapeHtml(v.label)}</option>`
+    : '<option value="">Озвучка недоступна</option>';
+  sel.disabled = true; // выбирать не из чего — это подпись текущего диктора
 }
 
-/** Нейроголос edge-tts: текст режется на куски, следующий кусок синтезируется, пока играет текущий. */
-async function speakEdge(node, { auto = false } = {}) {
+async function speakNode(node, { auto = false } = {}) {
   stopSpeech();
+  if (!TTS.available) {
+    if (!auto) toast('Озвучка недоступна: на сервере не установлен edge-tts', 'error');
+    return;
+  }
   const token = ++TTS.token;
   const text = cleanForSpeech(node._raw);
   if (!text) { if (!auto) toast('В этом сообщении нечего озвучивать'); return; }
-  const chunks = splitForSpeech(text, 400);
+  const chunks = splitForSpeech(text);
   setSpeakingUI(node);
   const synth = chunk => fetch(API + '/api/tts', {
     method: 'POST',
     headers: authHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ text: chunk, voice: TTS.engineVoice }),
+    body: JSON.stringify({ text: chunk }),
   }).then(async r => {
     if (!r.ok) {
       let msg = `HTTP ${r.status}`;
@@ -473,86 +438,12 @@ async function speakEdge(node, { auto = false } = {}) {
   if (token === TTS.token) { TTS.audio = null; setSpeakingUI(null); }
 }
 
-async function speakNode(node, { auto = false } = {}) {
-  if (TTS.edgeAvailable && TTS.engineVoice !== 'browser') return speakEdge(node, { auto });
-  if (!TTS.supported) {
-    if (!auto) darkAlert('Озвучка недоступна',
-      'Этот браузер не поддерживает синтез речи (Web Speech API). Открой DARK чат в Chrome, Edge или Яндекс Браузере.',
-      { icon: '🔇' });
-    return;
-  }
-  const wasSpeaking = speechSynthesis.speaking || speechSynthesis.pending;
-  stopSpeech();
-  const token = ++TTS.token;
-
-  const text = cleanForSpeech(node._raw);
-  if (!text) { if (!auto) toast('В этом сообщении нечего озвучивать'); return; }
-
-  const voices = await getVoicesAsync();
-  if (token !== TTS.token) return; // пока ждали голоса, чтение отменили
-  if (!voices.length) {
-    darkAlert('Голосов нет',
-      'В системе не найдено ни одного голоса для синтеза речи. В Windows: Параметры → Время и язык → Речь → «Добавить голоса», выбери русский.',
-      { icon: '🔇' });
-    return;
-  }
-  TTS.voice = pickDarkVoice(voices);
-  const hasRu = (TTS.voice.lang || '').toLowerCase().startsWith('ru');
-  if (!hasRu && /[а-яё]/i.test(text)) {
-    // нерусский голос кириллицу просто пропустит — честно объясняем, что делать
-    if (!auto || !TTS.warnedNoRu) {
-      TTS.warnedNoRu = true;
-      darkAlert('Нет русского голоса',
-        `В системе есть только голоса: ${[...new Set(voices.map(v => v.lang))].join(', ')}. ` +
-        'Чтобы DARK заговорил, добавь русский голос: Windows → Параметры → Время и язык → Речь → «Добавить голоса» → Русский, ' +
-        'затем перезапусти браузер. В Chrome и Edge обычно уже есть онлайн-голоса «Google русский» / «Microsoft … (Natural) — Russian».',
-        { icon: '🔇' });
-    }
-    return;
-  }
-  // Chrome иногда игнорирует speak() сразу после cancel()
-  if (wasSpeaking) await new Promise(r => setTimeout(r, 80));
-  if (token !== TTS.token) return;
-
-  const chunks = splitForSpeech(text);
-  setSpeakingUI(node);
-  chunks.forEach((chunk, i) => {
-    const u = new SpeechSynthesisUtterance(chunk);
-    u.voice = TTS.voice;
-    u.lang = TTS.voice.lang || 'ru-RU';
-    u.pitch = DARK_VOICE.pitch;
-    u.rate = DARK_VOICE.rate;
-    u.volume = DARK_VOICE.volume;
-    if (i === chunks.length - 1) {
-      u.onend = () => { if (token === TTS.token) setSpeakingUI(null); };
-    }
-    u.onerror = e => {
-      if (token !== TTS.token) return;                                // отменили сами — это нормально
-      if (e.error === 'interrupted' || e.error === 'canceled') return;
-      stopSpeech();
-      if (e.error === 'not-allowed') {
-        toast('Браузер заблокировал автоозвучку — нажми «Озвучить» у сообщения.', 'error');
-      } else {
-        toast(`Озвучка прервалась: ${e.error || 'ошибка синтеза речи'}`, 'error');
-      }
-    };
-    speechSynthesis.speak(u);
-  });
-  if (speechSynthesis.paused) speechSynthesis.resume();
-}
-
 function toggleSpeak(node) {
   if (TTS.node === node) stopSpeech();
   else speakNode(node);
 }
 
-if (TTS.supported) {
-  speechSynthesis.getVoices();                                   // прогрев списка голосов
-  window.addEventListener('beforeunload', () => speechSynthesis.cancel());
-}
-{
-  window.addEventListener('pagehide', () => { if (TTS.audio) TTS.audio.pause(); });
-}
+window.addEventListener('pagehide', () => { if (TTS.audio) TTS.audio.pause(); });
 
 async function copyText(text) {
   try {
@@ -929,7 +820,7 @@ function appendMessage(msg, opts = {}) {
       <div class="msg-meta"><span class="msg-role">${isUser ? 'Ты' : 'DARK'}</span>${badge}${time}${modelTag}<span class="msg-stats"></span></div>
       <div class="msg-content-wrap"><div class="msg-content"></div></div>
       <div class="msg-actions">
-        ${isUser ? '' : '<button class="speak" title="Озвучить мрачным голосом">▶ Озвучить</button>'}
+        ${isUser ? '' : '<button class="speak" title="Озвучить">▶ Озвучить</button>'}
         <button class="copy" title="Скопировать текст">⧉ Копировать</button>
         <button class="remember" title="Сохранить в долгую память">⛧ Запомнить</button>
         <button class="delete" title="Удалить сообщение">✕</button>
@@ -1573,11 +1464,9 @@ el.modelSelect.addEventListener('change', () => {
 el.presetSelect.addEventListener('change', syncSessionSettings);
 el.useMemory.addEventListener('change', () => localStorage.setItem(LS.useMemory, el.useMemory.checked ? '1' : '0'));
 el.autoSpeak.addEventListener('change', () => {
-  if (el.autoSpeak.checked && !TTS.supported && !TTS.edgeAvailable) {
+  if (el.autoSpeak.checked && !TTS.available) {
     el.autoSpeak.checked = false;
-    darkAlert('Озвучка недоступна',
-      'Этот браузер не поддерживает синтез речи (Web Speech API). Открой DARK чат в Chrome, Edge или Яндекс Браузере.',
-      { icon: '🔇' });
+    darkAlert('Озвучка недоступна', 'На сервере не установлен edge-tts (pip install edge-tts).', { icon: '🔇' });
   }
   localStorage.setItem(LS.autoSpeak, el.autoSpeak.checked ? '1' : '0');
   if (el.autoSpeak.checked) toast('Автоозвучка включена: новые ответы DARK будут зачитываться');

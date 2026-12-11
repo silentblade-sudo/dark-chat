@@ -23,6 +23,7 @@ from pydantic import BaseModel, Field
 
 from . import config, db, llm
 from .memory import CATEGORY_LABELS, format_memory_block, select_memory
+from .speech import clean_for_speech
 from .prompts import (ANALYSIS_INSTRUCTIONS, CASUAL_INSTRUCTIONS, CHAT_SUMMARY_HEADER, CLASSIFY_SYSTEM,
                       COMPACT_SYSTEM, CONFLICT_INSTRUCTIONS, CORE_RULES, GEMINI_RULES, STYLE_REMINDER, SUMMARIZE_SYSTEM,
                       build_analysis_message, looks_like_conversation)
@@ -279,13 +280,10 @@ async def list_models() -> dict[str, Any]:
 
 # ───────────────────────── озвучка edge-tts ─────────────────────────
 
-TTS_VOICES = [
-    {"id": "ru-RU-SvetlanaNeural", "label": "Светлана — мягкий женский (по умолчанию)"},
-    {"id": "ru-RU-DmitryNeural", "label": "Дмитрий — мужской"},
-    {"id": "en-US-AvaMultilingualNeural", "label": "Ava — мультиязычный женский"},
-    {"id": "en-US-AndrewMultilingualNeural", "label": "Andrew — мультиязычный мужской"},
-    {"id": "en-US-BrianMultilingualNeural", "label": "Brian — мультиязычный мужской, низкий"},
-]
+# Единственный диктор: ласковый «аниме»-пресет. Голос и интонация — из .env (TTS_VOICE/TTS_PITCH/TTS_RATE);
+# клиент голос не выбирает, поэтому сохранённый в браузере старый диктор ни на что не влияет.
+TTS_PRESET_ID = "anime"
+TTS_VOICES = [{"id": TTS_PRESET_ID, "label": "Ласковый аниме-голос"}]
 _TTS_VOICE_RE = re.compile(r"^[a-z]{2,3}-[A-Z]{2}-[A-Za-z]+Neural$")
 _TTS_PROSODY_RE = re.compile(r"^[+-]\d{1,3}(%|Hz)$")
 _tts_cache: "OrderedDict[str, bytes]" = OrderedDict()
@@ -305,8 +303,7 @@ async def tts_voices() -> dict[str, Any]:
         available = True
     except ImportError:
         available = False
-    return {"available": available, "default": config.TTS_VOICE, "pitch": config.TTS_PITCH,
-            "rate": config.TTS_RATE, "voices": TTS_VOICES}
+    return {"available": available, "default": TTS_PRESET_ID, "voices": TTS_VOICES}
 
 
 @app.post("/api/tts")
@@ -316,15 +313,16 @@ async def tts(body: TTSRequest) -> Response:
         import edge_tts
     except ImportError:
         raise HTTPException(503, "Озвучка edge-tts не установлена на сервере: pip install edge-tts")
-    voice = body.voice or config.TTS_VOICE
-    pitch = body.pitch or config.TTS_PITCH
-    rate = body.rate or config.TTS_RATE
+    # voice/pitch/rate из запроса игнорируются: всегда единственный пресет сервера
+    voice, pitch, rate = config.TTS_VOICE, config.TTS_PITCH, config.TTS_RATE
     if not _TTS_VOICE_RE.match(voice):
         raise HTTPException(422, "Неизвестный голос")
     if not (_TTS_PROSODY_RE.match(pitch) and pitch.endswith("Hz")) or not (
             _TTS_PROSODY_RE.match(rate) and rate.endswith("%")):
         raise HTTPException(422, "pitch — вида +6Hz, rate — вида +3%")
-    text = body.text.strip()
+    text = clean_for_speech(body.text)  # без заголовка, служебных меток и разметки
+    if not text:
+        raise HTTPException(422, "В тексте нечего озвучивать")
     key = hashlib.sha256(f"{voice}|{pitch}|{rate}|{text}".encode()).hexdigest()
     audio = _tts_cache.get(key)
     if audio is None:

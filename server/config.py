@@ -86,8 +86,10 @@ CLOUD_MODE: bool = _bool("CLOUD_MODE", False)
 ACCESS_CODE: str = os.getenv("ACCESS_CODE", "").strip()
 
 # ── Нейросетевая озвучка edge-tts (работает и на Linux-сервере, без Windows SAPI) ──
-TTS_VOICE: str = os.getenv("TTS_VOICE", "ru-RU-SvetlanaNeural").strip()
-TTS_PITCH: str = os.getenv("TTS_PITCH", "+6Hz").strip()
-TTS_RATE: str = os.getenv("TTS_RATE", "+3%").strip()
+# Единственный пресет «Ласковый аниме-голос». Базовый голос — мультиязычный женский: он читает русский
+# (японский ja-JP-NanamiNeural кириллицу не произносит — сервис не отдаёт звук).
+TTS_VOICE: str = os.getenv("TTS_VOICE", "en-US-AvaMultilingualNeural").strip()
+TTS_PITCH: str = os.getenv("TTS_PITCH", "+22Hz").strip()
+TTS_RATE: str = os.getenv("TTS_RATE", "+4%").strip()
 
 CLIENT_DIR: Path = BASE_DIR / "client"
