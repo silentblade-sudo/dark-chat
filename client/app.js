@@ -1,0 +1,1624 @@
+/* ═══════════════════ DARK чат — клиент ═══════════════════ */
+'use strict';
+
+const API = ''; // тот же origin; для раздельного хостинга укажите, например, 'http://localhost:8000'
+
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+
+const LS = {
+  model: 'dark.model',
+  preset: 'dark.preset',
+  useMemory: 'dark.useMemory',
+  autoSpeak: 'dark.autoSpeak',
+  lastSession: 'dark.lastSession',
+  accessCode: 'dark.accessCode',
+  ttsVoice: 'dark.ttsVoice',
+};
+
+const state = {
+  sessions: [],
+  currentId: null,
+  currentTitle: 'Новый чат',
+  presets: [],
+  models: [],
+  defaultModel: '',
+  ollamaOnline: false,
+  categories: {},
+  memory: [],
+  memEditingId: null,
+  memSourceMessageId: null,
+  presetEditingId: null,
+  controller: null,
+};
+
+const el = {
+  sidebar: $('#sidebar'),
+  backdrop: $('#sidebarBackdrop'),
+  sessionList: $('#sessionList'),
+  sessionSearch: $('#sessionSearch'),
+  messages: $('#messages'),
+  input: $('#input'),
+  sendBtn: $('#sendBtn'),
+  stopBtn: $('#stopBtn'),
+  modelSelect: $('#modelSelect'),
+  presetSelect: $('#presetSelect'),
+  useMemory: $('#useMemory'),
+  chatTitle: $('#chatTitle'),
+  memoryCount: $('#memoryCount'),
+  ollamaDot: $('#ollamaDot'),
+  ollamaStatus: $('#ollamaStatus'),
+  composerHint: $('#composerHint'),
+  autoSpeak: $('#autoSpeak'),
+};
+
+/* ─────────────────────── утилиты ─────────────────────── */
+
+/** Заголовок с кодом доступа (если сервер его требует и код уже введён). */
+function authHeaders(extra = {}) {
+  const code = localStorage.getItem(LS.accessCode);
+  return code ? { ...extra, 'X-Access-Code': code } : { ...extra };
+}
+
+async function api(path, opts = {}, retried = false) {
+  const init = { method: opts.method || 'GET', headers: authHeaders({ 'Content-Type': 'application/json' }) };
+  if (opts.body !== undefined) init.body = JSON.stringify(opts.body);
+  const res = await fetch(API + path, init);
+  if (res.status === 401 && !retried) {
+    // код сменили на сервере или его ещё нет — спрашиваем и повторяем запрос
+    await requireAccess(true);
+    return api(path, opts, true);
+  }
+  if (!res.ok) {
+    let msg = `HTTP ${res.status}`;
+    try {
+      const j = await res.json();
+      if (j.detail) msg = typeof j.detail === 'string' ? j.detail : j.detail.map(d => d.msg).join('; ');
+    } catch { /* пусто */ }
+    throw new Error(msg);
+  }
+  return res.status === 204 ? null : res.json();
+}
+
+function toast(text, type = '') {
+  const t = document.createElement('div');
+  t.className = `toast ${type}`;
+  t.textContent = text;
+  $('#toasts').appendChild(t);
+  setTimeout(() => { t.style.opacity = '0'; t.style.transition = 'opacity .3s'; }, 3200);
+  setTimeout(() => t.remove(), 3600);
+}
+
+function escapeHtml(s) {
+  return String(s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+/* ─────────────────────── диалоги DARK (вместо prompt/confirm/alert) ─────────────────────── */
+
+/**
+ * Универсальный диалог в стиле DARK чат.
+ * @param {object} o
+ * @param {string} o.title       заголовок
+ * @param {string} [o.text]      поясняющий текст
+ * @param {string} [o.icon]      символ в заголовке
+ * @param {boolean} [o.input]    показать поле ввода (режим prompt)
+ * @param {string} [o.value]     начальное значение поля
+ * @param {string} [o.placeholder]
+ * @param {number} [o.maxLength]
+ * @param {string} [o.okText]
+ * @param {string|null} [o.cancelText]  null — без кнопки отмены (режим alert)
+ * @param {boolean} [o.danger]   красная кнопка опасного действия
+ * @returns {Promise<string|boolean|null>} prompt: строка или null; confirm: true/false
+ */
+function darkDialog(o) {
+  return new Promise(resolve => {
+    const prevFocus = document.activeElement;
+    const overlay = document.createElement('div');
+    overlay.className = 'dlg-overlay';
+    overlay.innerHTML = `
+      <div class="dlg-card ${o.danger ? 'dlg-danger' : ''}" role="alertdialog" aria-modal="true" aria-labelledby="dlgTitle">
+        <div class="dlg-head">
+          <span class="dlg-icon">${escapeHtml(o.icon || (o.danger ? '☠' : o.input ? '✎' : '✠'))}</span>
+          <h3 id="dlgTitle">${escapeHtml(o.title)}</h3>
+        </div>
+        ${o.text ? `<p class="dlg-text">${escapeHtml(o.text)}</p>` : ''}
+        ${o.input ? `<input type="text" class="dlg-input" maxlength="${o.maxLength || 200}" placeholder="${escapeHtml(o.placeholder || '')}" />` : ''}
+        <div class="dlg-actions">
+          ${o.cancelText === null ? '' : `<button type="button" class="btn btn-ghost" data-r="cancel">${escapeHtml(o.cancelText || 'Отмена')}</button>`}
+          <button type="button" class="btn ${o.danger ? 'btn-danger' : 'btn-primary'}" data-r="ok">${escapeHtml(o.okText || 'OK')}</button>
+        </div>
+        <div class="dlg-hint">Enter — ${escapeHtml((o.okText || 'OK').toLowerCase())} · Esc — ${o.cancelText === null ? 'закрыть' : 'отмена'}</div>
+      </div>`;
+
+    const input = $('.dlg-input', overlay);
+    const okBtn = $('[data-r="ok"]', overlay);
+    if (input) input.value = o.value || '';
+
+    const close = result => {
+      document.removeEventListener('keydown', onKey, true);
+      document.removeEventListener('focusin', onFocusIn, true);
+      overlay.classList.add('closing');
+      setTimeout(() => overlay.remove(), 120);
+      if (prevFocus && prevFocus.focus) prevFocus.focus();
+      resolve(result);
+    };
+    const ok = () => {
+      if (input) {
+        const v = input.value.trim();
+        if (!v) { input.classList.add('shake'); setTimeout(() => input.classList.remove('shake'), 400); input.focus(); return; }
+        close(v);
+      } else {
+        close(true);
+      }
+    };
+    const cancel = () => close(input ? null : false);
+
+    // перехват клавиатуры в фазе захвата: диалог перекрывает остальные модалки
+    function onKey(e) {
+      if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); cancel(); }
+      else if (e.key === 'Enter' && !e.isComposing) {
+        // Enter на кнопке «Отмена» = отмена
+        e.preventDefault(); e.stopImmediatePropagation();
+        if (document.activeElement?.dataset?.r === 'cancel') cancel(); else ok();
+      } else if (e.key === 'Tab') {
+        const f = $$('input, button', overlay);
+        const i = f.indexOf(document.activeElement);
+        e.preventDefault();
+        f[(i + (e.shiftKey ? -1 : 1) + f.length) % f.length].focus();
+      }
+    }
+
+    const focusMain = () => {
+      if (input) { input.focus(); input.select(); } else okBtn.focus();
+    };
+    // фокус не может уйти из открытого диалога (иначе ввод попадёт в поле чата)
+    function onFocusIn(e) {
+      if (!overlay.contains(e.target)) focusMain();
+    }
+
+    overlay.addEventListener('mousedown', e => { if (e.target === overlay) { e.preventDefault(); cancel(); } });
+    okBtn.addEventListener('click', ok);
+    $('[data-r="cancel"]', overlay)?.addEventListener('click', cancel);
+    document.addEventListener('keydown', onKey, true);
+    document.addEventListener('focusin', onFocusIn, true);
+    document.body.appendChild(overlay);
+    focusMain(); // сразу, без requestAnimationFrame: в фоновой вкладке rAF не срабатывает
+  });
+}
+
+const darkConfirm = (title, text, opts = {}) =>
+  darkDialog({ title, text, okText: 'Подтвердить', ...opts });
+
+const darkPrompt = (title, text, value = '', opts = {}) =>
+  darkDialog({ title, text, value, input: true, okText: 'Сохранить', ...opts });
+
+const darkAlert = (title, text, opts = {}) =>
+  darkDialog({ title, text, okText: 'Понятно', cancelText: null, ...opts });
+
+// страховка: если где-то (в т.ч. в будущем коде) вызовут системные диалоги — показываем DARK-версию
+window.alert = msg => { darkAlert('Внимание', String(msg ?? '')); };
+
+/* ─────────────────────── вход по коду доступа ─────────────────────── */
+
+let accessPromise = null;
+
+/** Проверяет код на сервере: true — подходит (или код не нужен). */
+async function checkAccess(code) {
+  const res = await fetch(API + '/api/auth/status', { headers: code ? { 'X-Access-Code': code } : {} });
+  if (res.status === 429) throw new Error((await res.json()).detail);
+  const j = await res.json();
+  return !j.required || j.ok;
+}
+
+/** Компактное тёмное окно ввода кода. Не закрывается, пока код не подойдёт. */
+function requireAccess(force = false) {
+  if (accessPromise) return accessPromise;
+  accessPromise = (async () => {
+    const saved = localStorage.getItem(LS.accessCode);
+    if (!force) {
+      try { if (await checkAccess(saved)) return; } catch { /* покажем окно */ }
+    } else {
+      localStorage.removeItem(LS.accessCode);
+    }
+    await new Promise(resolve => {
+      const overlay = document.createElement('div');
+      overlay.className = 'dlg-overlay access-overlay';
+      overlay.innerHTML = `
+        <form class="dlg-card access-card" role="dialog" aria-modal="true" aria-labelledby="accessTitle" autocomplete="on">
+          <div class="access-mark">D</div>
+          <h3 id="accessTitle">DARK чат</h3>
+          <p class="dlg-text">Введи код доступа</p>
+          <input type="text" name="username" value="dark" autocomplete="username" hidden />
+          <input type="password" class="dlg-input" name="password" autocomplete="current-password"
+                 placeholder="Код доступа" maxlength="200" required />
+          <div class="access-error" aria-live="polite"></div>
+          <button type="submit" class="btn btn-primary access-btn">Войти</button>
+        </form>`;
+      const form = $('form', overlay);
+      const input = $('.dlg-input', overlay);
+      const err = $('.access-error', overlay);
+      const btn = $('.access-btn', overlay);
+      const keepFocus = e => { if (!overlay.contains(e.target)) input.focus(); };
+      document.addEventListener('focusin', keepFocus, true);
+      form.addEventListener('submit', async e => {
+        e.preventDefault();
+        const code = input.value.trim();
+        if (!code) return;
+        btn.disabled = true; err.textContent = '';
+        try {
+          if (await checkAccess(code)) {
+            localStorage.setItem(LS.accessCode, code);
+            document.removeEventListener('focusin', keepFocus, true);
+            overlay.remove();
+            resolve();
+            return;
+          }
+          err.textContent = 'Неверный код';
+        } catch (ex) {
+          err.textContent = ex.message || 'Сервер недоступен';
+        }
+        btn.disabled = false;
+        input.select();
+        input.classList.add('shake'); setTimeout(() => input.classList.remove('shake'), 400);
+      });
+      document.body.appendChild(overlay);
+      input.focus();
+    });
+  })().finally(() => { accessPromise = null; });
+  return accessPromise;
+}
+
+/* ─────────────────────── мрачная озвучка (Web Speech API) ─────────────────────── */
+
+const TTS = {
+  supported: 'speechSynthesis' in window && 'SpeechSynthesisUtterance' in window,
+  voice: null,
+  node: null,       // сообщение, которое сейчас читается
+  token: 0,         // номер текущего чтения: старые очереди после отмены игнорируются
+  warnedNoRu: false,
+  // нейроголоса edge-tts (через сервер /api/tts) — работают в любом браузере и на сервере без Windows
+  edgeAvailable: false,
+  engineVoice: 'browser',   // id голоса edge-tts или 'browser' (Web Speech API, «мрачный»)
+  audio: null,
+  audioStop: null,
+};
+
+// низко и медленно — жутковато, но разборчиво
+const DARK_VOICE = { pitch: 0.7, rate: 0.82, volume: 1 };
+
+function getVoicesAsync(timeout = 1500) {
+  return new Promise(resolve => {
+    const now = speechSynthesis.getVoices();
+    if (now.length) return resolve(now);
+    let finished = false;
+    const done = () => {
+      if (finished) return;
+      finished = true;
+      speechSynthesis.removeEventListener('voiceschanged', done);
+      resolve(speechSynthesis.getVoices());
+    };
+    speechSynthesis.addEventListener('voiceschanged', done);
+    setTimeout(done, timeout); // голоса так и не пришли
+  });
+}
+
+/** Русский мужской (обычно ниже) голос, если есть; иначе — лучший из доступных. */
+function pickDarkVoice(voices) {
+  const male = /(pavel|dmitr|maxim|yuri|ivan|alexand|ichiro|david|mark|george|guy|male|павел|дмитр|максим|юри|иван|муж)/i;
+  const female = /(irina|svetlana|ekaterina|katya|milena|daria|dariya|alena|female|ирин|светлан|екатер|милен|дарь|алён|жен)/i;
+  let best = null;
+  let bestScore = -Infinity;
+  for (const v of voices) {
+    let score = 0;
+    if ((v.lang || '').toLowerCase().startsWith('ru')) score += 100;
+    if (male.test(v.name)) score += 20;
+    if (female.test(v.name)) score -= 10;
+    if (v.localService) score += 3; // локальный голос не зависит от интернета
+    if (score > bestScore) { best = v; bestScore = score; }
+  }
+  return best;
+}
+
+/** Убирает markdown, код, ссылки, эмодзи и служебные знаки — остаётся чистая речь. */
+function cleanForSpeech(md) {
+  let t = String(md || '');
+  t = t.replace(/(`{3,}|~{3,})[\s\S]*?(?:\1|$)/g, '\nФрагмент кода пропущен.\n');
+  t = t.replace(/!\[[^\]]*\]\([^)]*\)/g, ' ');
+  t = t.replace(/\[([^\]]+)\]\([^)]*\)/g, '$1');
+  t = t.replace(/https?:\/\/\S+/g, ' ссылка ');
+  t = t.replace(/`([^`]*)`/g, '$1');
+  t = t.replace(/^\s{0,3}#{1,6}\s*/gm, '');          // заголовки
+  t = t.replace(/^\s*>\s?/gm, '');                     // цитаты
+  t = t.replace(/^\s*([-*+•]|\d+[.)])\s+/gm, '');      // маркеры списков
+  t = t.replace(/^\s*([-*_]\s*){3,}$/gm, '\n');        // горизонтальные линии
+  t = t.replace(/\*\*|__|~~|\*|_/g, '');               // жирный/курсив
+  t = t.replace(/\|/g, ', ');                          // таблицы
+  t = t.replace(/[\p{Extended_Pictographic}\u{1F1E6}-\u{1F1FF}️‍⃣]/gu, ''); // эмодзи
+  t = t.replace(/[✠☠⛧⚔✉✎⟳★☆◉○■▍➤⧉↺♪→←↑↓]/g, '');
+  t = t.replace(/[<>{}[\]\\^=#@$%&]/g, ' ');
+  t = t.replace(/[ \t]+/g, ' ');
+  t = t.replace(/\s*\n+\s*/g, '. ');                   // строки → паузы
+  t = t.replace(/([.!?…:;,])(\s*\.)+/g, '$1');         // «:.» → «:», «..» → «.»
+  return t.replace(/^[.\s]+/, '').trim();
+}
+
+/** Режет текст на куски до ~220 символов по предложениям: Chrome обрывает длинные фразы. */
+function splitForSpeech(text, max = 220) {
+  const sentences = text.match(/[^.!?…]+[.!?…]*\s*/g) || [text];
+  const chunks = [];
+  let cur = '';
+  for (let s of sentences) {
+    while (s.length > max) {
+      let cut = s.lastIndexOf(', ', max);
+      if (cut < max / 2) cut = s.lastIndexOf(' ', max);
+      if (cut <= 0) cut = max;
+      if (cur.trim()) { chunks.push(cur.trim()); cur = ''; }
+      chunks.push(s.slice(0, cut + 1).trim());
+      s = s.slice(cut + 1);
+    }
+    if (cur && (cur + s).length > max) { chunks.push(cur.trim()); cur = ''; }
+    cur += s;
+  }
+  if (cur.trim()) chunks.push(cur.trim());
+  return chunks.filter(c => /[\p{L}\p{N}]/u.test(c));
+}
+
+function setSpeakingUI(node) {
+  $$('.msg.msg-speaking').forEach(n => {
+    n.classList.remove('msg-speaking');
+    const b = $('.speak', n);
+    if (b) { b.innerHTML = '▶ Озвучить'; b.classList.remove('active'); b.title = 'Озвучить мрачным голосом'; }
+  });
+  TTS.node = node;
+  if (node && node.isConnected) {
+    node.classList.add('msg-speaking');
+    const b = $('.speak', node);
+    if (b) {
+      b.innerHTML = '<span class="eq"><i></i><i></i><i></i></span> Стоп';
+      b.classList.add('active');
+      b.title = 'Остановить озвучку';
+    }
+  }
+}
+
+/** Останавливает любую текущую озвучку. */
+function stopSpeech() {
+  TTS.token++;
+  if (TTS.supported) speechSynthesis.cancel();
+  if (TTS.audio) { TTS.audio.pause(); TTS.audio = null; }
+  if (TTS.audioStop) { TTS.audioStop(); TTS.audioStop = null; }
+  setSpeakingUI(null);
+}
+
+/** Голоса edge-tts с сервера → селектор «Диктор». */
+async function initTtsVoices() {
+  const sel = $('#ttsVoice');
+  if (!sel) return; // старая закэшированная страница без селектора — останется голос браузера
+  let data = { available: false, voices: [], default: '' };
+  try { data = await api('/api/tts/voices'); } catch { /* сервер без озвучки — останется голос браузера */ }
+  TTS.edgeAvailable = !!data.available;
+  const opts = (data.available ? data.voices : []).map(v =>
+    `<option value="${escapeHtml(v.id)}">${escapeHtml(v.label)}</option>`);
+  opts.push(`<option value="browser">Голос браузера — мрачный (офлайн)</option>`);
+  sel.innerHTML = opts.join('');
+  const saved = localStorage.getItem(LS.ttsVoice);
+  const ids = [...sel.options].map(o => o.value);
+  sel.value = saved && ids.includes(saved) ? saved : (data.available ? data.default : 'browser');
+  if (!ids.includes(sel.value)) sel.value = ids[0];
+  TTS.engineVoice = sel.value;
+  if (TTS.edgeAvailable) el.autoSpeak.disabled = false;
+  sel.addEventListener('change', () => {
+    stopSpeech();
+    TTS.engineVoice = sel.value;
+    localStorage.setItem(LS.ttsVoice, sel.value);
+    toast(sel.value === 'browser' ? 'Озвучка: голос браузера' : `Озвучка: ${sel.selectedOptions[0].textContent}`);
+  });
+}
+
+/** Нейроголос edge-tts: текст режется на куски, следующий кусок синтезируется, пока играет текущий. */
+async function speakEdge(node, { auto = false } = {}) {
+  stopSpeech();
+  const token = ++TTS.token;
+  const text = cleanForSpeech(node._raw);
+  if (!text) { if (!auto) toast('В этом сообщении нечего озвучивать'); return; }
+  const chunks = splitForSpeech(text, 400);
+  setSpeakingUI(node);
+  const synth = chunk => fetch(API + '/api/tts', {
+    method: 'POST',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ text: chunk, voice: TTS.engineVoice }),
+  }).then(async r => {
+    if (!r.ok) {
+      let msg = `HTTP ${r.status}`;
+      try { msg = (await r.json()).detail || msg; } catch { /* пусто */ }
+      throw new Error(msg);
+    }
+    return URL.createObjectURL(await r.blob());
+  });
+  let next = synth(chunks[0]);
+  next.catch(() => {});
+  for (let i = 0; i < chunks.length; i++) {
+    let url;
+    try {
+      url = await next;
+    } catch (e) {
+      if (token === TTS.token) { stopSpeech(); toast(`Озвучка: ${e.message}`, 'error'); }
+      return;
+    }
+    if (i + 1 < chunks.length) { next = synth(chunks[i + 1]); next.catch(() => {}); } // готовим следующий кусок заранее
+    if (token !== TTS.token) { URL.revokeObjectURL(url); return; }
+    const audio = new Audio(url);
+    TTS.audio = audio;
+    try {
+      await new Promise((resolve, reject) => {
+        TTS.audioStop = resolve;
+        audio.onended = resolve;
+        audio.onerror = () => reject(new Error('браузер не смог проиграть звук'));
+        audio.play().catch(reject);
+      });
+    } catch (e) {
+      if (token === TTS.token) {
+        stopSpeech();
+        if (e.name === 'NotAllowedError') toast('Браузер заблокировал автоозвучку — нажми «Озвучить» у сообщения.', 'error');
+        else toast(`Озвучка прервалась: ${e.message}`, 'error');
+      }
+      return;
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+    if (token !== TTS.token) return;
+  }
+  if (token === TTS.token) { TTS.audio = null; setSpeakingUI(null); }
+}
+
+async function speakNode(node, { auto = false } = {}) {
+  if (TTS.edgeAvailable && TTS.engineVoice !== 'browser') return speakEdge(node, { auto });
+  if (!TTS.supported) {
+    if (!auto) darkAlert('Озвучка недоступна',
+      'Этот браузер не поддерживает синтез речи (Web Speech API). Открой DARK чат в Chrome, Edge или Яндекс Браузере.',
+      { icon: '🔇' });
+    return;
+  }
+  const wasSpeaking = speechSynthesis.speaking || speechSynthesis.pending;
+  stopSpeech();
+  const token = ++TTS.token;
+
+  const text = cleanForSpeech(node._raw);
+  if (!text) { if (!auto) toast('В этом сообщении нечего озвучивать'); return; }
+
+  const voices = await getVoicesAsync();
+  if (token !== TTS.token) return; // пока ждали голоса, чтение отменили
+  if (!voices.length) {
+    darkAlert('Голосов нет',
+      'В системе не найдено ни одного голоса для синтеза речи. В Windows: Параметры → Время и язык → Речь → «Добавить голоса», выбери русский.',
+      { icon: '🔇' });
+    return;
+  }
+  TTS.voice = pickDarkVoice(voices);
+  const hasRu = (TTS.voice.lang || '').toLowerCase().startsWith('ru');
+  if (!hasRu && /[а-яё]/i.test(text)) {
+    // нерусский голос кириллицу просто пропустит — честно объясняем, что делать
+    if (!auto || !TTS.warnedNoRu) {
+      TTS.warnedNoRu = true;
+      darkAlert('Нет русского голоса',
+        `В системе есть только голоса: ${[...new Set(voices.map(v => v.lang))].join(', ')}. ` +
+        'Чтобы DARK заговорил, добавь русский голос: Windows → Параметры → Время и язык → Речь → «Добавить голоса» → Русский, ' +
+        'затем перезапусти браузер. В Chrome и Edge обычно уже есть онлайн-голоса «Google русский» / «Microsoft … (Natural) — Russian».',
+        { icon: '🔇' });
+    }
+    return;
+  }
+  // Chrome иногда игнорирует speak() сразу после cancel()
+  if (wasSpeaking) await new Promise(r => setTimeout(r, 80));
+  if (token !== TTS.token) return;
+
+  const chunks = splitForSpeech(text);
+  setSpeakingUI(node);
+  chunks.forEach((chunk, i) => {
+    const u = new SpeechSynthesisUtterance(chunk);
+    u.voice = TTS.voice;
+    u.lang = TTS.voice.lang || 'ru-RU';
+    u.pitch = DARK_VOICE.pitch;
+    u.rate = DARK_VOICE.rate;
+    u.volume = DARK_VOICE.volume;
+    if (i === chunks.length - 1) {
+      u.onend = () => { if (token === TTS.token) setSpeakingUI(null); };
+    }
+    u.onerror = e => {
+      if (token !== TTS.token) return;                                // отменили сами — это нормально
+      if (e.error === 'interrupted' || e.error === 'canceled') return;
+      stopSpeech();
+      if (e.error === 'not-allowed') {
+        toast('Браузер заблокировал автоозвучку — нажми «Озвучить» у сообщения.', 'error');
+      } else {
+        toast(`Озвучка прервалась: ${e.error || 'ошибка синтеза речи'}`, 'error');
+      }
+    };
+    speechSynthesis.speak(u);
+  });
+  if (speechSynthesis.paused) speechSynthesis.resume();
+}
+
+function toggleSpeak(node) {
+  if (TTS.node === node) stopSpeech();
+  else speakNode(node);
+}
+
+if (TTS.supported) {
+  speechSynthesis.getVoices();                                   // прогрев списка голосов
+  window.addEventListener('beforeunload', () => speechSynthesis.cancel());
+}
+{
+  window.addEventListener('pagehide', () => { if (TTS.audio) TTS.audio.pause(); });
+}
+
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    ta.remove();
+  }
+}
+
+function parseDate(iso) {
+  return iso ? new Date(iso) : new Date();
+}
+
+function dayGroup(iso) {
+  const d = parseDate(iso);
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  const diff = (today - new Date(d.getFullYear(), d.getMonth(), d.getDate())) / 86400000;
+  if (diff <= 0) return 'Сегодня';
+  if (diff === 1) return 'Вчера';
+  if (diff < 7) return 'Последние 7 дней';
+  if (diff < 30) return 'Последние 30 дней';
+  return d.toLocaleDateString('ru-RU', { month: 'long', year: 'numeric' });
+}
+
+function fmtTime(iso) {
+  return parseDate(iso).toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+}
+
+/* ─────────────────────── markdown ─────────────────────── */
+
+if (window.marked) {
+  marked.setOptions({ gfm: true, breaks: true });
+}
+
+function fallbackMarkdown(text) {
+  const parts = String(text).split(/(```[\s\S]*?(?:```|$))/g);
+  return parts.map(p => {
+    const m = p.match(/^```([\w+-]*)\n?([\s\S]*?)(?:```)?$/);
+    if (m && p.startsWith('```')) {
+      return `<pre><code class="language-${escapeHtml(m[1] || 'plaintext')}">${escapeHtml(m[2])}</code></pre>`;
+    }
+    let h = escapeHtml(p);
+    h = h.replace(/^### (.*)$/gm, '<h3>$1</h3>')
+      .replace(/^## (.*)$/gm, '<h2>$1</h2>')
+      .replace(/^# (.*)$/gm, '<h1>$1</h1>')
+      .replace(/^&gt; (.*)$/gm, '<blockquote>$1</blockquote>')
+      .replace(/^[-*] (.*)$/gm, '• $1')
+      .replace(/`([^`\n]+)`/g, '<code>$1</code>')
+      .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
+      .replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>')
+      .replace(/\n/g, '<br>');
+    return h;
+  }).join('');
+}
+
+function renderMarkdown(text) {
+  // без DOMPurify не доверяем HTML из marked — используем безопасный упрощённый рендер
+  if (window.marked && window.DOMPurify) {
+    return DOMPurify.sanitize(marked.parse(String(text)));
+  }
+  return fallbackMarkdown(text);
+}
+
+function enhanceCode(container) {
+  $$('pre', container).forEach(pre => {
+    if (pre.parentElement.classList.contains('code-block')) return;
+    const code = pre.querySelector('code') || pre;
+    const langClass = Array.from(code.classList).find(c => c.startsWith('language-'));
+    const lang = langClass ? langClass.replace('language-', '') : 'text';
+
+    const wrap = document.createElement('div');
+    wrap.className = 'code-block';
+    const head = document.createElement('div');
+    head.className = 'code-head';
+    head.innerHTML = `<span>${escapeHtml(lang)}</span>`;
+    const btn = document.createElement('button');
+    btn.className = 'code-copy';
+    btn.type = 'button';
+    btn.textContent = 'Копировать';
+    btn.addEventListener('click', async () => {
+      await copyText(code.innerText);
+      btn.textContent = 'Скопировано ✓';
+      btn.classList.add('copied');
+      setTimeout(() => { btn.textContent = 'Копировать'; btn.classList.remove('copied'); }, 1600);
+    });
+    head.appendChild(btn);
+    pre.replaceWith(wrap);
+    wrap.appendChild(head);
+    wrap.appendChild(pre);
+
+    if (window.hljs && code !== pre) {
+      try {
+        if (lang !== 'text' && lang !== 'plaintext' && !hljs.getLanguage(lang)) {
+          code.className = '';
+        }
+        hljs.highlightElement(code);
+      } catch { /* язык не поддерживается — оставляем как есть */ }
+    }
+  });
+}
+
+/* ─────────────────────── статус Ollama и модели ─────────────────────── */
+
+function setOllamaStatus(online, text) {
+  state.ollamaOnline = online;
+  el.ollamaDot.className = `dot ${online ? 'ok' : 'bad'}`;
+  el.ollamaStatus.textContent = text;
+}
+
+async function loadModels() {
+  try {
+    const data = await api('/api/models');
+    state.modelInfo = data.models; // [{name, provider}]
+    state.models = data.models.map(m => m.name);
+    state.defaultModel = data.default;
+    state.offlineModels = data.models.filter(m => m.offline).map(m => m.name);
+    state.cloudMode = !!data.cloud_mode;
+    const local = data.models.filter(m => m.provider !== 'gemini' && !m.offline).length;
+    const cloud = data.models.filter(m => m.provider === 'gemini').length;
+    const geminiPart = cloud ? ` · Gemini: ${cloud}` : '';
+    if (data.cloud_mode) {
+      setOllamaStatus(cloud > 0, cloud ? `Облачный режим · Gemini: ${cloud}` : 'Облачный режим: нет GEMINI_API_KEY');
+    } else if (data.online) {
+      setOllamaStatus(true, `Ollama онлайн · моделей: ${local}${geminiPart}`);
+    } else if (cloud) {
+      setOllamaStatus(false, `Ollama офлайн · доступен Gemini: ${cloud}`);
+    } else {
+      setOllamaStatus(false, 'Ollama недоступна — запусти «ollama serve»');
+    }
+    renderModelSelect();
+  } catch (e) {
+    setOllamaStatus(false, 'Сервер DARK недоступен');
+  }
+}
+
+const isGeminiModel = name => /^gemini/i.test(name || '');
+
+function renderModelSelect(selected) {
+  const current = selected || el.modelSelect.value || localStorage.getItem(LS.model) || state.defaultModel;
+  const names = [...state.models];
+  if (state.defaultModel && !names.includes(state.defaultModel)) names.unshift(state.defaultModel);
+  if (current && !names.includes(current)) names.unshift(current);
+  const offline = n => (state.offlineModels || []).includes(n) || (state.cloudMode && !isGeminiModel(n));
+  const option = n => {
+    const mark = offline(n) ? ' (офлайн)'
+      : !state.models.includes(n) ? (isGeminiModel(n) ? ' (нет ключа)' : ' (не установлена)') : '';
+    return `<option value="${escapeHtml(n)}"${offline(n) ? ' disabled' : ''}>${escapeHtml(n)}${mark}</option>`;
+  };
+  // в облаке локальных моделей нет вовсе — прячем, чтобы не путать
+  const local = names.filter(n => !isGeminiModel(n) && !state.cloudMode);
+  const cloud = names.filter(isGeminiModel);
+  el.modelSelect.innerHTML =
+    (local.length ? `<optgroup label="Локальные · Ollama (офлайн)">${local.map(option).join('')}</optgroup>` : '') +
+    (cloud.length ? `<optgroup label="Облако · Google Gemini">${cloud.map(option).join('')}</optgroup>` : '');
+  const usable = names.filter(n => !offline(n));
+  el.modelSelect.value = current && usable.includes(current) ? current
+    : (state.defaultModel && usable.includes(state.defaultModel) ? state.defaultModel : (usable[0] || names[0] || ''));
+  el.modelSelect.title = isGeminiModel(el.modelSelect.value)
+    ? 'Облачная модель Google Gemini — нужен интернет' : 'Локальная модель Ollama — работает офлайн';
+}
+
+/* ─────────────────────── пресеты ─────────────────────── */
+
+async function loadPresets() {
+  state.presets = await api('/api/presets');
+  renderPresetSelect();
+}
+
+function defaultPresetId() {
+  const def = state.presets.find(p => p.is_default) || state.presets[0];
+  return def ? def.id : null;
+}
+
+function renderPresetSelect(selected) {
+  const stored = Number(localStorage.getItem(LS.preset)) || null;
+  let current = selected ?? (Number(el.presetSelect.value) || stored || defaultPresetId());
+  if (!state.presets.some(p => p.id === current)) current = defaultPresetId();
+  el.presetSelect.innerHTML = state.presets.map(p =>
+    `<option value="${p.id}">${escapeHtml(p.name)}${p.is_default ? ' ★' : ''}</option>`
+  ).join('');
+  if (current) el.presetSelect.value = String(current);
+}
+
+/* ─────────────────────── сессии ─────────────────────── */
+
+async function loadSessions() {
+  state.sessions = await api('/api/sessions');
+  renderSessions();
+}
+
+function renderSessions() {
+  const q = el.sessionSearch.value.trim().toLowerCase();
+  const list = state.sessions.filter(s => !q || s.title.toLowerCase().includes(q));
+  if (!list.length) {
+    el.sessionList.innerHTML = `<div class="session-empty">${q ? 'Ничего не найдено' : 'Пока нет чатов.<br>Начни новый.'}</div>`;
+    return;
+  }
+  let html = '';
+  let lastGroup = '';
+  for (const s of list) {
+    const g = dayGroup(s.updated_at);
+    if (g !== lastGroup) { html += `<div class="session-group">${escapeHtml(g)}</div>`; lastGroup = g; }
+    html += `
+      <div class="session-item ${s.id === state.currentId ? 'active' : ''}" data-id="${s.id}" title="${escapeHtml(s.title)}">
+        <span class="session-title">${escapeHtml(s.title)}</span>
+        <span class="session-actions">
+          <button class="ren" data-act="rename" title="Переименовать">✎</button>
+          <button class="del" data-act="delete" title="Удалить">✕</button>
+        </span>
+      </div>`;
+  }
+  el.sessionList.innerHTML = html;
+}
+
+el.sessionList.addEventListener('click', async e => {
+  const item = e.target.closest('.session-item');
+  if (!item) return;
+  const id = item.dataset.id;
+  const act = e.target.closest('button')?.dataset.act;
+  if (act === 'rename') {
+    const s = state.sessions.find(x => x.id === id);
+    const title = await darkPrompt('Переименовать чат', 'Новое название отобразится в списке чатов слева.',
+      s?.title || '', { placeholder: 'Название чата', maxLength: 200 });
+    if (title && title.trim()) {
+      try {
+        await api(`/api/sessions/${id}`, { method: 'PATCH', body: { title: title.trim() } });
+        if (id === state.currentId) setTitle(title.trim());
+        await loadSessions();
+      } catch (err) { toast(err.message, 'error'); }
+    }
+    return;
+  }
+  if (act === 'delete') {
+    const s = state.sessions.find(x => x.id === id);
+    const yes = await darkConfirm('Удалить чат?',
+      `«${s?.title || 'Без названия'}» будет удалён вместе со всей историей сообщений. Это действие нельзя отменить.`,
+      { danger: true, okText: 'Удалить' });
+    if (!yes) return;
+    try {
+      await api(`/api/sessions/${id}`, { method: 'DELETE' });
+      if (id === state.currentId) newChat();
+      await loadSessions();
+      toast('Чат удалён', 'ok');
+    } catch (err) { toast(err.message, 'error'); }
+    return;
+  }
+  if (state.controller) { toast('Дождись окончания ответа или нажми «Стоп»'); return; }
+  await openSession(id);
+  closeSidebar();
+});
+
+el.sessionSearch.addEventListener('input', renderSessions);
+
+function setTitle(t) {
+  state.currentTitle = t || 'Новый чат';
+  el.chatTitle.textContent = state.currentTitle;
+  document.title = `${state.currentTitle} — DARK чат`;
+}
+
+async function openSession(id) {
+  stopSpeech();
+  try {
+    const data = await api(`/api/sessions/${id}`);
+    state.currentId = data.id;
+    localStorage.setItem(LS.lastSession, data.id);
+    setTitle(data.title);
+    if (data.model) renderModelSelect(data.model);
+    if (data.preset_id) renderPresetSelect(data.preset_id);
+    el.messages.innerHTML = '';
+    if (!data.messages.length) renderWelcome();
+    data.messages.forEach(m => appendMessage(m));
+    scrollToBottom(true);
+    renderSessions();
+  } catch (e) {
+    toast(`Не удалось открыть чат: ${e.message}`, 'error');
+    localStorage.removeItem(LS.lastSession);
+    newChat();
+  }
+}
+
+function newChat() {
+  stopSpeech();
+  state.currentId = null;
+  localStorage.removeItem(LS.lastSession);
+  setTitle('Новый чат');
+  renderModelSelect(localStorage.getItem(LS.model) || state.defaultModel);
+  renderPresetSelect(Number(localStorage.getItem(LS.preset)) || defaultPresetId());
+  renderWelcome();
+  renderSessions();
+  el.input.focus();
+}
+
+async function syncSessionSettings() {
+  localStorage.setItem(LS.model, el.modelSelect.value);
+  localStorage.setItem(LS.preset, el.presetSelect.value);
+  if (!state.currentId) return;
+  try {
+    await api(`/api/sessions/${state.currentId}`, {
+      method: 'PATCH',
+      body: { model: el.modelSelect.value, preset_id: Number(el.presetSelect.value) },
+    });
+  } catch (e) { toast(e.message, 'error'); }
+}
+
+/* ─────────────────────── отрисовка сообщений ─────────────────────── */
+
+function renderWelcome() {
+  el.messages.innerHTML = `
+    <div class="welcome">
+      <div class="welcome-mark">D</div>
+      <h1>DARK <span>чат</span></h1>
+      <p>Холодный стратег с долгой памятью. Без нотаций — только расклад сил, варианты ходов и лучший из них.</p>
+      <div class="welcome-cards">
+        <div class="welcome-card" data-action="analysis">
+          <b style="--i:0">✉ Разобрать переписку</b>
+          <small>Вставь диалог — получишь мотивы сторон, 2–4 стратегии и готовый ответ.</small>
+        </div>
+        <div class="welcome-card" data-prompt="Мне предстоят сложные переговоры. Помоги выстроить стратегию: я опишу стороны, мои цели и ограничения, а ты разложи рычаги, риски и сценарии.">
+          <b>⚔ Стратегия переговоров</b>
+          <small>Расклад сил, рычаги давления, сценарии на 2–3 хода вперёд.</small>
+        </div>
+        <div class="welcome-card" data-prompt="Разбери мою ситуацию без утешений: где я обманываю себя, какие тут скрытые риски и что делать. Ситуация: ">
+          <b>☠ Жёсткий разбор ситуации</b>
+          <small>Честный взгляд на слабые места и самообман.</small>
+        </div>
+        <div class="welcome-card" data-action="memory">
+          <b>⛧ Долгая память</b>
+          <small>Цели, принципы и правила, которые DARK учитывает во всех чатах.</small>
+        </div>
+      </div>
+    </div>`;
+}
+
+el.messages.addEventListener('click', e => {
+  const card = e.target.closest('.welcome-card');
+  if (!card) return;
+  if (card.dataset.action === 'analysis') return openAnalysis();
+  if (card.dataset.action === 'memory') return openMemory();
+  if (card.dataset.prompt) {
+    el.input.value = card.dataset.prompt;
+    autosize();
+    el.input.focus();
+    el.input.setSelectionRange(el.input.value.length, el.input.value.length);
+  }
+});
+
+function clearWelcome() {
+  const w = $('.welcome', el.messages);
+  if (w) w.remove();
+}
+
+function appendMessage(msg, opts = {}) {
+  clearWelcome();
+  const isUser = msg.role === 'user';
+  const node = document.createElement('div');
+  node.className = `msg ${isUser ? 'msg-user' : 'msg-assistant'}`;
+  if (msg.id) node.dataset.id = msg.id;
+  node._raw = msg.content || '';
+
+  const badge = msg.kind === 'analysis' ? '<span class="badge">разбор</span>' : '';
+  const time = msg.created_at ? `<span>${fmtTime(msg.created_at)}</span>` : '';
+  const modelTag = !isUser && msg.model ? `<span>· ${escapeHtml(msg.model)}</span>` : '';
+
+  node.innerHTML = `
+    <div class="msg-avatar">${isUser ? 'Я' : 'D'}</div>
+    <div class="msg-body">
+      <div class="msg-meta"><span class="msg-role">${isUser ? 'Ты' : 'DARK'}</span>${badge}${time}${modelTag}<span class="msg-stats"></span></div>
+      <div class="msg-content-wrap"><div class="msg-content"></div></div>
+      <div class="msg-actions">
+        ${isUser ? '' : '<button class="speak" title="Озвучить мрачным голосом">▶ Озвучить</button>'}
+        <button class="copy" title="Скопировать текст">⧉ Копировать</button>
+        <button class="remember" title="Сохранить в долгую память">⛧ Запомнить</button>
+        <button class="delete" title="Удалить сообщение">✕</button>
+      </div>
+    </div>`;
+
+  const content = $('.msg-content', node);
+  if (opts.pending) {
+    content.innerHTML = '<div class="typing"><span></span><span></span><span></span></div>';
+  } else {
+    setMessageContent(node, msg.content, isUser && msg.kind !== 'analysis');
+  }
+  if (!msg.id) $('.delete', node).classList.add('hidden');
+  if (opts.pending) $('.speak', node)?.classList.add('hidden'); // озвучить можно только готовый ответ
+  el.messages.appendChild(node);
+  return node;
+}
+
+function setMessageContent(node, text, plain = false) {
+  node._raw = text;
+  const content = $('.msg-content', node);
+  if (plain) {
+    content.className = 'msg-content plain';
+    content.textContent = text;
+  } else {
+    content.className = 'msg-content markdown';
+    content.innerHTML = renderMarkdown(text);
+    enhanceCode(content);
+  }
+}
+
+el.messages.addEventListener('click', async e => {
+  const btn = e.target.closest('.msg-actions button');
+  if (!btn) return;
+  const node = btn.closest('.msg');
+  const text = node._raw || '';
+  if (btn.classList.contains('speak')) {
+    toggleSpeak(node);
+  } else if (btn.classList.contains('copy')) {
+    await copyText(text);
+    toast('Скопировано', 'ok');
+  } else if (btn.classList.contains('remember')) {
+    openMemory({ content: text.slice(0, 8000), category: 'note', sourceId: Number(node.dataset.id) || null });
+  } else if (btn.classList.contains('delete')) {
+    const id = node.dataset.id;
+    if (!id) return;
+    const yes = await darkConfirm('Удалить сообщение?',
+      'Сообщение исчезнет из истории чата, и модель больше не будет его учитывать.',
+      { danger: true, okText: 'Удалить' });
+    if (!yes) return;
+    try {
+      await api(`/api/messages/${id}`, { method: 'DELETE' });
+      if (TTS.node === node) stopSpeech();
+      node.remove();
+      if (!$('.msg', el.messages)) renderWelcome();
+    } catch (err) { toast(err.message, 'error'); }
+  }
+});
+
+function isNearBottom() {
+  const m = el.messages;
+  return m.scrollHeight - m.scrollTop - m.clientHeight < 140;
+}
+
+function scrollToBottom(force = false) {
+  if (force || isNearBottom()) el.messages.scrollTop = el.messages.scrollHeight;
+}
+
+/* ─────────────────────── стриминг ─────────────────────── */
+
+function setStreamingUI(on) {
+  el.sendBtn.classList.toggle('hidden', on);
+  el.stopBtn.classList.toggle('hidden', !on);
+  $('#anSubmit').disabled = on;
+  el.composerHint.textContent = on ? 'DARK думает…' : '';
+}
+
+// сколько терпеть полную тишину от сервера (он шлёт ping раз в 10 с)
+const STREAM_SILENCE_MS = 60_000;
+
+/**
+ * Отправляет запрос на потоковый эндпоинт и рисует ответ по мере генерации.
+ * @param {string} url
+ * @param {object} body
+ * @param {{userText:string, kind:string, restoreToInput?:boolean}} opts
+ */
+async function runStream(url, body, opts) {
+  if (state.controller) return;
+  const controller = new AbortController();
+  state.controller = controller;
+  setStreamingUI(true);
+  stopSpeech(); // новый вопрос — старая озвучка больше не нужна
+
+  const userNode = appendMessage({ role: 'user', content: opts.userText, kind: opts.kind });
+  const botNode = appendMessage({ role: 'assistant', content: '' }, { pending: true });
+  scrollToBottom(true);
+
+  let text = '';
+  let renderQueued = false;
+  let finished = false;
+  let watchdog = null;
+  let stalled = false;
+  const content = $('.msg-content', botNode);
+
+  const render = () => {
+    renderQueued = false;
+    const stick = isNearBottom();
+    content.className = 'msg-content markdown streaming-cursor';
+    content.innerHTML = renderMarkdown(text);
+    if (stick) scrollToBottom(true);
+  };
+
+  const finalize = (note) => {
+    if (finished) return;
+    finished = true;
+    if (text) {
+      setMessageContent(botNode, note ? `${text}\n\n${note}` : text);
+      $('.speak', botNode)?.classList.remove('hidden');
+    } else {
+      botNode.remove();
+    }
+  };
+
+  const handleEvent = ev => {
+    switch (ev.type) {
+      case 'meta': {
+        const isNew = state.currentId !== ev.session_id;
+        state.currentId = ev.session_id;
+        localStorage.setItem(LS.lastSession, ev.session_id);
+        userNode.dataset.id = ev.user_message_id;
+        $('.delete', userNode).classList.remove('hidden');
+        setTitle(ev.title);
+        if (ev.memory_used) {
+          $('.msg-stats', botNode).textContent = `память: ${ev.memory_used}`;
+        }
+        if (isNew) loadSessions();
+        break;
+      }
+      case 'status':
+        // сервер сжимает начало длинного чата в сводку — показываем, что он не завис
+        if (!text) content.innerHTML = `<span class="msg-status">${escapeHtml(ev.message)}</span>`;
+        el.composerHint.textContent = ev.message;
+        break;
+      case 'model_switch': {
+        toast(`${ev.from}: ${ev.reason}. Отвечает ${ev.to}`);
+        const st = $('.msg-stats', botNode);
+        st.textContent = `${st.textContent ? st.textContent + ' · ' : ''}→ ${ev.to}`;
+        break;
+      }
+      case 'context': {
+        el.composerHint.textContent = 'DARK думает…';
+        const st = $('.msg-stats', botNode);
+        if (ev.memory_used && !st.textContent) st.textContent = `память: ${ev.memory_used}`;
+        if (ev.summary_used) {
+          st.textContent = `${st.textContent ? st.textContent + ' · ' : ''}начало чата: сводка`;
+          st.title = `Ранние сообщения сжаты в сводку, в окне целиком: ${ev.in_window}`;
+        }
+        break;
+      }
+      case 'token':
+        text += ev.content;
+        if (!renderQueued) { renderQueued = true; requestAnimationFrame(render); }
+        break;
+      case 'error': {
+        if (ev.user_message_removed) {
+          userNode.remove();
+          if (opts.restoreToInput && !el.input.value.trim()) { el.input.value = opts.userText; autosize(); }
+        }
+        if (text) {
+          finalize();
+          const err = document.createElement('div');
+          err.className = 'msg-error';
+          err.textContent = `⚠ ${ev.message}`;
+          $('.msg-body', botNode).appendChild(err);
+        } else {
+          finished = true;
+          content.className = 'msg-content';
+          content.innerHTML = `<div class="msg-error">⚠ ${escapeHtml(ev.message)}</div>`;
+          $$('.msg-actions button', botNode).forEach(b => b.classList.add('hidden'));
+        }
+        toast(ev.message, 'error');
+        break;
+      }
+      case 'done': {
+        finalize();
+        if (ev.assistant_message_id) {
+          botNode.dataset.id = ev.assistant_message_id;
+          $('.delete', botNode).classList.remove('hidden');
+        }
+        const s = ev.stats || {};
+        const prevStats = $('.msg-stats', botNode).textContent;
+        if (s.provider === 'gemini' && s.total_duration) {
+          const sec = (s.total_duration / 1e9).toFixed(1);
+          $('.msg-stats', botNode).textContent = `${prevStats ? prevStats + ' · ' : ''}Gemini · ${s.eval_count ? s.eval_count + ' ток · ' : ''}${sec} с`;
+        } else if (s.eval_count && s.eval_duration) {
+          const tps = (s.eval_count / (s.eval_duration / 1e9)).toFixed(1);
+          $('.msg-stats', botNode).textContent = `${prevStats ? prevStats + ' · ' : ''}${s.eval_count} ток · ${tps} ток/с`;
+        }
+        if (el.autoSpeak.checked && text && botNode.isConnected) speakNode(botNode, { auto: true });
+        break;
+      }
+    }
+  };
+
+  try {
+    const res = await fetch(API + url, {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json', Accept: 'text/event-stream' }),
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+    if (res.status === 401) {
+      handleEvent({ type: 'error', message: 'Нужен код доступа — введи его и отправь сообщение ещё раз.', user_message_removed: true });
+      requireAccess(true);
+      return;
+    }
+    if (!res.ok || !res.body) {
+      let msg = `HTTP ${res.status}`;
+      try { const j = await res.json(); if (j.detail) msg = typeof j.detail === 'string' ? j.detail : JSON.stringify(j.detail); } catch { /* пусто */ }
+      handleEvent({ type: 'error', message: msg, user_message_removed: true });
+      return;
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    // сервер шлёт ping каждые 10 с; минута полной тишины — соединение мертво, не висим вечно
+    let lastByte = Date.now();
+    watchdog = setInterval(() => {
+      if (Date.now() - lastByte > STREAM_SILENCE_MS) { stalled = true; controller.abort(); }
+    }, 5000);
+    while (true) {
+      const { value, done } = await reader.read();
+      lastByte = Date.now();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let idx;
+      while ((idx = buf.indexOf('\n\n')) >= 0) {
+        const chunk = buf.slice(0, idx);
+        buf = buf.slice(idx + 2);
+        for (const line of chunk.split('\n')) {
+          if (!line.startsWith('data:')) continue;
+          try { handleEvent(JSON.parse(line.slice(5).trim())); } catch { /* битый фрагмент */ }
+        }
+      }
+    }
+    if (!finished) {
+      // стрим закрылся без done/error — сервер упал посреди ответа
+      if (text) finalize();
+      else handleEvent({ type: 'error', message: 'Сервер оборвал ответ без объяснений. Загляни в data/server.log', user_message_removed: false });
+    }
+  } catch (e) {
+    if (e.name === 'AbortError' && stalled) {
+      handleEvent({ type: 'error', message: 'Сервер не отвечает больше минуты — запрос прерван. Проверь, что DARK чат и Ollama запущены.', user_message_removed: false });
+    } else if (e.name === 'AbortError') {
+      finalize('_[ответ прерван]_');
+      if (!text) toast('Генерация остановлена');
+    } else {
+      handleEvent({ type: 'error', message: `Сеть: ${e.message}`, user_message_removed: false });
+    }
+  } finally {
+    clearInterval(watchdog);
+    state.controller = null;
+    setStreamingUI(false);
+    loadSessions().catch(() => {});
+    el.input.focus();
+  }
+}
+
+async function sendMessage() {
+  const text = el.input.value.trim();
+  if (!text || state.controller) return;
+  el.input.value = '';
+  autosize();
+  await runStream('/api/chat/stream', {
+    session_id: state.currentId,
+    message: text,
+    model: el.modelSelect.value || null,
+    preset_id: Number(el.presetSelect.value) || null,
+    use_memory: el.useMemory.checked,
+  }, { userText: text, kind: 'chat', restoreToInput: true });
+}
+
+el.sendBtn.addEventListener('click', sendMessage);
+el.stopBtn.addEventListener('click', () => state.controller?.abort());
+
+el.input.addEventListener('keydown', e => {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+    e.preventDefault();
+    sendMessage();
+  }
+});
+
+function autosize() {
+  el.input.style.height = 'auto';
+  el.input.style.height = Math.min(el.input.scrollHeight, 260) + 'px';
+}
+el.input.addEventListener('input', autosize);
+
+/* ─────────────────────── модалки (общее) ─────────────────────── */
+
+function openModal(id) { $(id).classList.remove('hidden'); }
+function closeModal(modal) { modal.classList.add('hidden'); }
+
+$$('.modal').forEach(modal => {
+  modal.addEventListener('mousedown', e => { if (e.target === modal) closeModal(modal); });
+  $$('[data-close]', modal).forEach(b => b.addEventListener('click', () => closeModal(modal)));
+});
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape') {
+    const open = $$('.modal').filter(m => !m.classList.contains('hidden')).pop();
+    if (open) closeModal(open);
+  }
+});
+
+/* ─────────────────────── разбор переписки ─────────────────────── */
+
+function openAnalysis() {
+  $('#anNewSession').checked = !state.currentId ? false : $('#anNewSession').checked;
+  openModal('#analysisModal');
+  setTimeout(() => $('#anConversation').focus(), 50);
+}
+
+$('#openAnalysisBtn').addEventListener('click', openAnalysis);
+$('#anConversation').addEventListener('input', e => {
+  $('#anCounter').textContent = `${e.target.value.length.toLocaleString('ru-RU')} символов`;
+});
+
+$('#anSubmit').addEventListener('click', async () => {
+  const conversation = $('#anConversation').value.trim();
+  if (!conversation) { toast('Вставь переписку', 'error'); $('#anConversation').focus(); return; }
+  if (state.controller) { toast('Дождись окончания текущего ответа'); return; }
+
+  const goal = $('#anGoal').value.trim();
+  const relation = $('#anRelation').value.trim();
+  const ctx = $('#anContext').value.trim();
+  const context = [relation && `Кто мы друг другу: ${relation}`, ctx].filter(Boolean).join('\n');
+  const newSession = $('#anNewSession').checked;
+
+  // отдельный пресет не нужен: «DARK Стратег» сам включает тактический разбор переписки
+  closeModal($('#analysisModal'));
+  if (newSession) {
+    state.currentId = null;
+    el.messages.innerHTML = '';
+    setTitle('Новый чат');
+  }
+
+  const preview = [
+    '### 🩸 Переписка на разбор',
+    `**Моя цель:** ${goal || '_не указана_'}`,
+    context ? `**Моя позиция / контекст:** ${context}` : '',
+    '**Переписка:**\n```text\n' + conversation.replace(/```/g, 'ˋˋˋ') + '\n```',
+  ].filter(Boolean).join('\n\n');
+
+  $('#anConversation').value = '';
+  $('#anGoal').value = '';
+  $('#anRelation').value = '';
+  $('#anContext').value = '';
+  $('#anCounter').textContent = '0 символов';
+
+  await runStream('/api/analyze/stream', {
+    session_id: state.currentId,
+    conversation,
+    goal,
+    context,
+    model: el.modelSelect.value || null,
+    preset_id: Number(el.presetSelect.value) || null,
+    use_memory: el.useMemory.checked,
+    new_session: newSession,
+  }, { userText: preview, kind: 'analysis' });
+});
+
+/* ─────────────────────── долгая память ─────────────────────── */
+
+async function loadCategories() {
+  state.categories = await api('/api/memory/categories');
+  const opts = Object.entries(state.categories)
+    .map(([k, v]) => `<option value="${k}">${escapeHtml(v)}</option>`).join('');
+  $('#memCategory').innerHTML = opts;
+  $('#memFilter').innerHTML = '<option value="">Все категории</option>' + opts;
+}
+
+async function loadMemory() {
+  const q = $('#memSearch').value.trim();
+  const cat = $('#memFilter').value;
+  const params = new URLSearchParams();
+  if (q) params.set('q', q);
+  if (cat) params.set('category', cat);
+  state.memory = await api(`/api/memory${params.toString() ? '?' + params : ''}`);
+  renderMemory();
+  if (!q && !cat) updateMemoryCount(state.memory);
+}
+
+async function refreshMemoryCount() {
+  try { updateMemoryCount(await api('/api/memory')); } catch { /* пусто */ }
+}
+
+function updateMemoryCount(items) {
+  el.memoryCount.textContent = items.filter(i => i.is_active).length;
+}
+
+function renderMemory() {
+  const list = $('#memoryList');
+  if (!state.memory.length) {
+    list.innerHTML = '<div class="empty">Память пуста. Добавь цели, принципы, правила и факты о себе —<br>DARK будет учитывать их во всех чатах.</div>';
+    return;
+  }
+  list.innerHTML = state.memory.map(m => `
+    <div class="mem-item ${m.is_active ? '' : 'inactive'} ${m.pinned ? 'pinned' : ''} ${m.id === state.memEditingId ? 'editing' : ''}" data-id="${m.id}">
+      <div class="mem-top">
+        <span class="mem-cat ${m.category}">${escapeHtml(state.categories[m.category] || m.category)}</span>
+        <span>приоритет ${m.priority}</span>
+        <span>· ${fmtTime(m.updated_at)}</span>
+        <span class="mem-actions">
+          <button data-act="pin" class="${m.pinned ? 'on' : ''}" title="${m.pinned ? 'Открепить' : 'Закрепить (всегда в контексте)'}">★</button>
+          <button data-act="toggle" title="${m.is_active ? 'Выключить' : 'Включить'}">${m.is_active ? '◉' : '○'}</button>
+          <button data-act="edit" title="Редактировать">✎</button>
+          <button data-act="delete" class="del" title="Удалить">✕</button>
+        </span>
+      </div>
+      <div class="mem-content">${escapeHtml(m.content)}</div>
+    </div>`).join('');
+}
+
+function resetMemoryForm(prefill = {}) {
+  state.memEditingId = null;
+  state.memSourceMessageId = prefill.sourceId || null;
+  $('#memFormTitle').textContent = prefill.content ? 'Запомнить из сообщения' : 'Новая запись';
+  $('#memCategory').value = prefill.category || 'fact';
+  $('#memContent').value = prefill.content || '';
+  $('#memPriority').value = 5;
+  $('#memPriorityVal').textContent = '5';
+  $('#memPinned').checked = false;
+  $('#memActive').checked = true;
+  $('#memSave').textContent = 'Сохранить';
+  renderMemory();
+}
+
+async function openMemory(prefill) {
+  openModal('#memoryModal');
+  if (!Object.keys(state.categories).length) await loadCategories();
+  resetMemoryForm(prefill || {});
+  await loadMemory();
+  if (prefill?.content) {
+    const ta = $('#memContent');
+    ta.focus();
+    ta.select();
+    toast('Сократи текст до сути и сохрани');
+  }
+}
+
+$('#openMemoryBtn').addEventListener('click', () => { openMemory(); closeSidebar(); });
+$('#memPriority').addEventListener('input', e => { $('#memPriorityVal').textContent = e.target.value; });
+$('#memCancel').addEventListener('click', () => resetMemoryForm());
+
+let memSearchTimer;
+$('#memSearch').addEventListener('input', () => {
+  clearTimeout(memSearchTimer);
+  memSearchTimer = setTimeout(loadMemory, 250);
+});
+$('#memFilter').addEventListener('change', loadMemory);
+
+$('#memoryForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  const content = $('#memContent').value.trim();
+  if (!content) { toast('Пустая запись', 'error'); return; }
+  const body = {
+    category: $('#memCategory').value,
+    content,
+    priority: Number($('#memPriority').value),
+    pinned: $('#memPinned').checked,
+    is_active: $('#memActive').checked,
+  };
+  try {
+    if (state.memEditingId) {
+      await api(`/api/memory/${state.memEditingId}`, { method: 'PUT', body });
+      toast('Запись обновлена', 'ok');
+    } else {
+      await api('/api/memory', { method: 'POST', body: { ...body, source_message_id: state.memSourceMessageId } });
+      toast('Сохранено в долгую память', 'ok');
+    }
+    resetMemoryForm();
+    await loadMemory();
+    refreshMemoryCount();
+  } catch (err) { toast(err.message, 'error'); }
+});
+
+$('#memoryList').addEventListener('click', async e => {
+  const btn = e.target.closest('button[data-act]');
+  if (!btn) return;
+  const id = Number(btn.closest('.mem-item').dataset.id);
+  const item = state.memory.find(m => m.id === id);
+  if (!item) return;
+  try {
+    switch (btn.dataset.act) {
+      case 'pin':
+        await api(`/api/memory/${id}`, { method: 'PUT', body: { pinned: !item.pinned } });
+        break;
+      case 'toggle':
+        await api(`/api/memory/${id}`, { method: 'PUT', body: { is_active: !item.is_active } });
+        break;
+      case 'edit':
+        state.memEditingId = id;
+        state.memSourceMessageId = null;
+        $('#memFormTitle').textContent = 'Редактирование';
+        $('#memCategory').value = item.category;
+        $('#memContent').value = item.content;
+        $('#memPriority').value = item.priority;
+        $('#memPriorityVal').textContent = item.priority;
+        $('#memPinned').checked = item.pinned;
+        $('#memActive').checked = item.is_active;
+        $('#memSave').textContent = 'Обновить';
+        renderMemory();
+        $('#memContent').focus();
+        return;
+      case 'delete':
+        if (!await darkConfirm('Удалить из долгой памяти?',
+          `«${item.content.length > 120 ? item.content.slice(0, 120) + '…' : item.content}» — DARK перестанет учитывать эту запись во всех чатах.`,
+          { danger: true, okText: 'Удалить', icon: '⛧' })) return;
+        await api(`/api/memory/${id}`, { method: 'DELETE' });
+        if (state.memEditingId === id) resetMemoryForm();
+        toast('Удалено', 'ok');
+        break;
+    }
+    await loadMemory();
+    refreshMemoryCount();
+  } catch (err) { toast(err.message, 'error'); }
+});
+
+/* ─────────────────────── редактор пресетов ─────────────────────── */
+
+function renderPresetList() {
+  $('#presetList').innerHTML = state.presets.map(p => `
+    <div class="preset-item ${p.id === state.presetEditingId ? 'active' : ''}" data-id="${p.id}">
+      <div class="p-name">${escapeHtml(p.name)}</div>
+      <div class="p-meta">t=${p.temperature} · top_p=${p.top_p}${p.is_builtin ? ' · встроенный' : ''}${p.is_default ? ' · <span class="def">по умолчанию</span>' : ''}</div>
+    </div>`).join('') || '<div class="empty">Нет пресетов</div>';
+}
+
+function fillPresetForm(p) {
+  state.presetEditingId = p ? p.id : null;
+  $('#prName').value = p?.name || '';
+  $('#prPrompt').value = p?.system_prompt || '';
+  $('#prTemp').value = p?.temperature ?? 0.7;
+  $('#prTempVal').textContent = Number($('#prTemp').value).toFixed(2);
+  $('#prTopP').value = p?.top_p ?? 0.9;
+  $('#prTopPVal').textContent = Number($('#prTopP').value).toFixed(2);
+  $('#prDefault').checked = !!p?.is_default;
+  $('#presetDelete').classList.toggle('hidden', !p);
+  $('#presetReset').classList.toggle('hidden', !(p && p.is_builtin));
+  renderPresetList();
+}
+
+async function openPresets(id) {
+  await loadPresets();
+  const target = state.presets.find(p => p.id === (id ?? Number(el.presetSelect.value))) || state.presets[0];
+  fillPresetForm(target);
+  openModal('#presetModal');
+}
+
+$('#openPresetsBtn').addEventListener('click', () => { openPresets(); closeSidebar(); });
+$('#editPresetBtn').addEventListener('click', () => openPresets(Number(el.presetSelect.value)));
+$('#presetNew').addEventListener('click', () => {
+  fillPresetForm(null);
+  $('#prName').value = 'Мой пресет';
+  $('#prName').focus();
+  $('#prName').select();
+});
+$('#prTemp').addEventListener('input', e => { $('#prTempVal').textContent = Number(e.target.value).toFixed(2); });
+$('#prTopP').addEventListener('input', e => { $('#prTopPVal').textContent = Number(e.target.value).toFixed(2); });
+
+$('#presetList').addEventListener('click', e => {
+  const item = e.target.closest('.preset-item');
+  if (!item) return;
+  fillPresetForm(state.presets.find(p => p.id === Number(item.dataset.id)));
+});
+
+$('#presetForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  const body = {
+    name: $('#prName').value.trim(),
+    system_prompt: $('#prPrompt').value.trim(),
+    temperature: Number($('#prTemp').value),
+    top_p: Number($('#prTopP').value),
+    is_default: $('#prDefault').checked,
+  };
+  if (!body.name || !body.system_prompt) { toast('Заполни название и промпт', 'error'); return; }
+  try {
+    const saved = state.presetEditingId
+      ? await api(`/api/presets/${state.presetEditingId}`, { method: 'PUT', body })
+      : await api('/api/presets', { method: 'POST', body });
+    await loadPresets();
+    fillPresetForm(state.presets.find(p => p.id === saved.id));
+    renderPresetSelect(saved.id);
+    syncSessionSettings();
+    toast('Пресет сохранён', 'ok');
+  } catch (err) { toast(err.message, 'error'); }
+});
+
+$('#presetDelete').addEventListener('click', async () => {
+  if (!state.presetEditingId) return;
+  const p = state.presets.find(x => x.id === state.presetEditingId);
+  const yes = await darkConfirm('Удалить пресет?',
+    `Пресет «${p?.name}» будет удалён. Чаты, которые его использовали, перейдут на пресет по умолчанию.`,
+    { danger: true, okText: 'Удалить' });
+  if (!yes) return;
+  try {
+    await api(`/api/presets/${state.presetEditingId}`, { method: 'DELETE' });
+    await loadPresets();
+    fillPresetForm(state.presets[0]);
+    toast('Пресет удалён', 'ok');
+  } catch (err) { toast(err.message, 'error'); }
+});
+
+$('#presetReset').addEventListener('click', async () => {
+  if (!state.presetEditingId) return;
+  const yes = await darkConfirm('Сбросить пресет?',
+    'Системный промпт, temperature и top_p вернутся к стандартным значениям DARK. Твои правки этого пресета пропадут.',
+    { okText: 'Сбросить', icon: '↺' });
+  if (!yes) return;
+  try {
+    const p = await api(`/api/presets/${state.presetEditingId}/reset`, { method: 'POST' });
+    await loadPresets();
+    fillPresetForm(p);
+    toast('Пресет сброшен', 'ok');
+  } catch (err) { toast(err.message, 'error'); }
+});
+
+/* ─────────────────────── прочее UI ─────────────────────── */
+
+$('#newChatBtn').addEventListener('click', () => {
+  if (state.controller) { toast('Дождись окончания ответа или нажми «Стоп»'); return; }
+  newChat();
+  closeSidebar();
+});
+$('#refreshModels').addEventListener('click', async () => { await loadModels(); toast('Список моделей обновлён'); });
+el.modelSelect.addEventListener('change', () => {
+  el.modelSelect.title = isGeminiModel(el.modelSelect.value)
+    ? 'Облачная модель Google Gemini — нужен интернет' : 'Локальная модель Ollama — работает офлайн';
+  syncSessionSettings();
+});
+el.presetSelect.addEventListener('change', syncSessionSettings);
+el.useMemory.addEventListener('change', () => localStorage.setItem(LS.useMemory, el.useMemory.checked ? '1' : '0'));
+el.autoSpeak.addEventListener('change', () => {
+  if (el.autoSpeak.checked && !TTS.supported && !TTS.edgeAvailable) {
+    el.autoSpeak.checked = false;
+    darkAlert('Озвучка недоступна',
+      'Этот браузер не поддерживает синтез речи (Web Speech API). Открой DARK чат в Chrome, Edge или Яндекс Браузере.',
+      { icon: '🔇' });
+  }
+  localStorage.setItem(LS.autoSpeak, el.autoSpeak.checked ? '1' : '0');
+  if (el.autoSpeak.checked) toast('Автоозвучка включена: новые ответы DARK будут зачитываться');
+  else stopSpeech();
+});
+
+function closeSidebar() {
+  el.sidebar.classList.remove('open');
+  el.backdrop.classList.remove('show');
+}
+$('#toggleSidebar').addEventListener('click', () => {
+  el.sidebar.classList.toggle('open');
+  el.backdrop.classList.toggle('show');
+});
+el.backdrop.addEventListener('click', closeSidebar);
+
+document.addEventListener('keydown', e => {
+  if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 'O' || e.key === 'o' || e.key === 'Щ' || e.key === 'щ')) {
+    e.preventDefault();
+    $('#newChatBtn').click();
+  }
+});
+
+/* ─────────────────────── старт ─────────────────────── */
+
+(async function init() {
+  el.useMemory.checked = localStorage.getItem(LS.useMemory) !== '0';
+  el.autoSpeak.checked = localStorage.getItem(LS.autoSpeak) === '1'; // по умолчанию выключено
+  renderWelcome();
+  await requireAccess(); // если на сервере задан ACCESS_CODE — сначала код
+  initTtsVoices();
+  try {
+    await Promise.all([loadModels(), loadPresets(), loadSessions(), loadCategories(), refreshMemoryCount()]);
+  } catch (e) {
+    toast(`Ошибка загрузки: ${e.message}`, 'error');
+  }
+  const last = localStorage.getItem(LS.lastSession);
+  if (last && state.sessions.some(s => s.id === last)) {
+    await openSession(last);
+  } else {
+    newChat();
+  }
+  setInterval(loadModels, 60000);
+})();

@@ -1,0 +1,992 @@
+"""DARK чат — FastAPI-сервер: API + раздача веб-клиента."""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import json
+import logging
+import mimetypes
+import re
+import time
+from collections import OrderedDict
+import sqlite3
+from contextlib import asynccontextmanager
+from typing import Any, AsyncIterator, Optional
+
+import httpx
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from . import config, db, llm
+from .memory import CATEGORY_LABELS, format_memory_block, select_memory
+from .prompts import (ANALYSIS_INSTRUCTIONS, CASUAL_INSTRUCTIONS, CHAT_SUMMARY_HEADER, CLASSIFY_SYSTEM,
+                      COMPACT_SYSTEM, CONFLICT_INSTRUCTIONS, CORE_RULES, GEMINI_RULES, STYLE_REMINDER, SUMMARIZE_SYSTEM,
+                      build_analysis_message, looks_like_conversation)
+
+log = logging.getLogger("dark_chat")
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    db.init_db()
+    log.info("БД: %s | Ollama: %s | модель по умолчанию: %s | Gemini: %s | код доступа: %s",
+             config.DB_PATH, "выключена (CLOUD_MODE)" if config.CLOUD_MODE else config.OLLAMA_URL,
+             llm.default_model(), ", ".join(config.GEMINI_MODELS) if llm.gemini_enabled() else "выключен",
+             "включён" if config.ACCESS_CODE else "нет")
+    yield
+
+
+app = FastAPI(title="DARK чат", version="1.0.0", lifespan=lifespan)
+
+class AccessCodeGuard:
+    """Если задан ACCESS_CODE, все /api/... (кроме /api/auth/status) требуют заголовок X-Access-Code.
+    Подбор кода тормозится: после 8 неверных попыток с одного IP за 10 минут — пауза 10 минут."""
+
+    PUBLIC = {"/api/auth/status"}
+    WINDOW, MAX_FAILS = 600.0, 8
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+        self.fails: dict[str, list[float]] = {}
+
+    @staticmethod
+    def _client_ip(scope: dict[str, Any]) -> str:
+        for k, v in scope.get("headers") or []:
+            if k == b"x-forwarded-for":  # за прокси Render/Railway реальный IP — первый в списке
+                return v.decode("latin-1").split(",")[0].strip()
+        return (scope.get("client") or ("?",))[0]
+
+    def blocked(self, ip: str) -> bool:
+        now = time.monotonic()
+        recent = [t for t in self.fails.get(ip, []) if now - t < self.WINDOW]
+        self.fails[ip] = recent
+        return len(recent) >= self.MAX_FAILS
+
+    def record_fail(self, ip: str) -> None:
+        self.fails.setdefault(ip, []).append(time.monotonic())
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if (scope["type"] != "http" or not config.ACCESS_CODE or scope.get("method") == "OPTIONS"
+                or not scope["path"].startswith("/api/") or scope["path"] in self.PUBLIC):
+            return await self.app(scope, receive, send)
+        ip = self._client_ip(scope)
+        if self.blocked(ip):
+            resp = JSONResponse({"detail": "Слишком много неверных попыток ввода кода. Подожди 10 минут."},
+                                status_code=429)
+            return await resp(scope, receive, send)
+        code = access_code_from_headers(scope.get("headers") or [])
+        if code is None or not check_access_code(code):
+            if code:
+                self.record_fail(ip)
+            resp = JSONResponse({"detail": "Нужен код доступа", "auth_required": True}, status_code=401)
+            return await resp(scope, receive, send)
+        return await self.app(scope, receive, send)
+
+
+def access_code_from_headers(headers: list[tuple[bytes, bytes]]) -> Optional[str]:
+    for k, v in headers:
+        if k == b"x-access-code":
+            return v.decode("utf-8", errors="replace").strip()
+        if k == b"authorization":
+            val = v.decode("utf-8", errors="replace")
+            if val.lower().startswith("bearer "):
+                return val[7:].strip()
+    return None
+
+
+def check_access_code(code: str) -> bool:
+    # сравнение за постоянное время — по скорости ответа код не подобрать
+    return hmac.compare_digest(hashlib.sha256(code.encode()).digest(),
+                               hashlib.sha256(config.ACCESS_CODE.encode()).digest())
+
+
+app.add_middleware(AccessCodeGuard)
+
+_allow_all = "*" in config.CORS_ORIGINS
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"] if _allow_all else config.CORS_ORIGINS,
+    allow_credentials=not _allow_all,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# ───────────────────────── схемы ─────────────────────────
+
+class SessionCreate(BaseModel):
+    title: Optional[str] = None
+    model: Optional[str] = None
+    preset_id: Optional[int] = None
+
+
+class SessionUpdate(BaseModel):
+    title: Optional[str] = None
+    model: Optional[str] = None
+    preset_id: Optional[int] = None
+
+
+class PresetIn(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    system_prompt: str = Field(min_length=1, max_length=50_000)
+    temperature: float = Field(0.7, ge=0.0, le=2.0)
+    top_p: float = Field(0.9, ge=0.0, le=1.0)
+    is_default: bool = False
+
+
+class PresetUpdate(BaseModel):
+    name: Optional[str] = Field(None, min_length=1, max_length=100)
+    system_prompt: Optional[str] = Field(None, min_length=1, max_length=50_000)
+    temperature: Optional[float] = Field(None, ge=0.0, le=2.0)
+    top_p: Optional[float] = Field(None, ge=0.0, le=1.0)
+    is_default: Optional[bool] = None
+
+
+class MemoryIn(BaseModel):
+    category: str = "fact"
+    content: str = Field(min_length=1, max_length=8000)
+    priority: int = Field(5, ge=1, le=10)
+    pinned: bool = False
+    is_active: bool = True
+    source_message_id: Optional[int] = None
+
+
+class MemoryUpdate(BaseModel):
+    category: Optional[str] = None
+    content: Optional[str] = Field(None, min_length=1, max_length=8000)
+    priority: Optional[int] = Field(None, ge=1, le=10)
+    pinned: Optional[bool] = None
+    is_active: Optional[bool] = None
+
+
+class ChatRequest(BaseModel):
+    session_id: Optional[str] = None
+    message: str = Field(min_length=1, max_length=200_000)
+    model: Optional[str] = None
+    preset_id: Optional[int] = None
+    use_memory: bool = True
+    temperature: Optional[float] = Field(None, ge=0.0, le=2.0)
+    top_p: Optional[float] = Field(None, ge=0.0, le=1.0)
+
+
+class AnalyzeRequest(BaseModel):
+    session_id: Optional[str] = None
+    conversation: str = Field(min_length=1, max_length=200_000)
+    goal: str = Field("", max_length=4000)
+    context: str = Field("", max_length=8000)
+    model: Optional[str] = None
+    preset_id: Optional[int] = None
+    use_memory: bool = True
+    new_session: bool = False
+
+
+def _check_category(category: Optional[str]) -> None:
+    if category is not None and category not in CATEGORY_LABELS:
+        raise HTTPException(422, f"Неизвестная категория. Допустимо: {', '.join(CATEGORY_LABELS)}")
+
+
+# ───────────────────────── служебное ─────────────────────────
+
+@app.get("/api/auth/status")
+async def auth_status(request: Request) -> dict[str, Any]:
+    """Публичный: нужен ли код и подходит ли переданный (для окна входа в интерфейсе)."""
+    if not config.ACCESS_CODE:
+        return {"required": False, "ok": True}
+    code = access_code_from_headers(request.scope.get("headers") or [])
+    ok = bool(code) and check_access_code(code)
+    if code and not ok:
+        _guard_instance_fail(request)
+        if _guard_blocked(request):
+            raise HTTPException(429, "Слишком много неверных попыток ввода кода. Подожди 10 минут.")
+    return {"required": True, "ok": ok}
+
+
+_status_fails: dict[str, list[float]] = {}
+
+
+def _guard_key(request: Request) -> str:
+    fwd = request.headers.get("x-forwarded-for")
+    return fwd.split(",")[0].strip() if fwd else (request.client.host if request.client else "?")
+
+
+def _guard_instance_fail(request: Request) -> None:
+    _status_fails.setdefault(_guard_key(request), []).append(time.monotonic())
+
+
+def _guard_blocked(request: Request) -> bool:
+    now = time.monotonic()
+    key = _guard_key(request)
+    recent = [t for t in _status_fails.get(key, []) if now - t < AccessCodeGuard.WINDOW]
+    _status_fails[key] = recent
+    return len(recent) >= AccessCodeGuard.MAX_FAILS
+
+
+@app.get("/api/health")
+async def health() -> dict[str, Any]:
+    ollama_ok: Optional[bool] = None
+    if llm.ollama_enabled():
+        ollama_ok = False
+        try:
+            async with httpx.AsyncClient(timeout=3) as client:
+                r = await client.get(f"{config.OLLAMA_URL}/api/version")
+                ollama_ok = r.status_code == 200
+        except httpx.HTTPError:
+            pass
+    return {"status": "ok", "cloud_mode": config.CLOUD_MODE, "ollama": ollama_ok,
+            "gemini": llm.gemini_enabled(), "access_code": bool(config.ACCESS_CODE)}
+
+
+@app.get("/api/models")
+async def list_models() -> dict[str, Any]:
+    """Локальные модели Ollama + облачные Gemini (если задан GEMINI_API_KEY).
+    CLOUD_MODE: Ollama не опрашивается, в списке только Gemini.
+    Ollama недоступна локально: модель по умолчанию помечается offline, активными остаются Gemini."""
+    gemini = [{"name": n, "provider": "gemini", "size": None, "family": "gemini", "parameter_size": None}
+              for n in config.GEMINI_MODELS] if llm.gemini_enabled() else []
+    base = {"cloud_mode": config.CLOUD_MODE, "gemini": bool(gemini)}
+    if not llm.ollama_enabled():
+        return {**base, "online": False, "default": llm.default_model(), "models": gemini}
+    try:
+        async with httpx.AsyncClient(timeout=5) as client:
+            r = await client.get(f"{config.OLLAMA_URL}/api/tags")
+            r.raise_for_status()
+            data = r.json()
+        local = [
+            {
+                "name": m.get("name") or m.get("model"),
+                "provider": "ollama",
+                "size": m.get("size"),
+                "family": (m.get("details") or {}).get("family"),
+                "parameter_size": (m.get("details") or {}).get("parameter_size"),
+            }
+            for m in data.get("models", [])
+        ]
+        local.sort(key=lambda m: m["name"] or "")
+        return {**base, "online": True, "default": config.DEFAULT_MODEL, "models": local + gemini}
+    except (httpx.HTTPError, ValueError) as e:
+        log.warning("Ollama недоступна: %s", e)
+        offline = [] if llm.is_gemini(config.DEFAULT_MODEL) else [
+            {"name": config.DEFAULT_MODEL, "provider": "ollama", "offline": True}]
+        default = config.DEFAULT_MODEL if not gemini else (
+            config.DEFAULT_MODEL if llm.is_gemini(config.DEFAULT_MODEL) else gemini[0]["name"])
+        return {**base, "online": False, "default": default, "models": offline + gemini, "error": str(e)}
+
+
+# ───────────────────────── озвучка edge-tts ─────────────────────────
+
+TTS_VOICES = [
+    {"id": "ru-RU-SvetlanaNeural", "label": "Светлана — мягкий женский (по умолчанию)"},
+    {"id": "ru-RU-DmitryNeural", "label": "Дмитрий — мужской"},
+    {"id": "en-US-AvaMultilingualNeural", "label": "Ava — мультиязычный женский"},
+    {"id": "en-US-AndrewMultilingualNeural", "label": "Andrew — мультиязычный мужской"},
+    {"id": "en-US-BrianMultilingualNeural", "label": "Brian — мультиязычный мужской, низкий"},
+]
+_TTS_VOICE_RE = re.compile(r"^[a-z]{2,3}-[A-Z]{2}-[A-Za-z]+Neural$")
+_TTS_PROSODY_RE = re.compile(r"^[+-]\d{1,3}(%|Hz)$")
+_tts_cache: "OrderedDict[str, bytes]" = OrderedDict()
+
+
+class TTSRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=4000)
+    voice: Optional[str] = None
+    pitch: Optional[str] = None
+    rate: Optional[str] = None
+
+
+@app.get("/api/tts/voices")
+async def tts_voices() -> dict[str, Any]:
+    try:
+        import edge_tts  # noqa: F401
+        available = True
+    except ImportError:
+        available = False
+    return {"available": available, "default": config.TTS_VOICE, "pitch": config.TTS_PITCH,
+            "rate": config.TTS_RATE, "voices": TTS_VOICES}
+
+
+@app.post("/api/tts")
+async def tts(body: TTSRequest) -> Response:
+    """Синтез речи нейроголосом Microsoft (edge-tts) → MP3. Работает на любом сервере, включая Linux."""
+    try:
+        import edge_tts
+    except ImportError:
+        raise HTTPException(503, "Озвучка edge-tts не установлена на сервере: pip install edge-tts")
+    voice = body.voice or config.TTS_VOICE
+    pitch = body.pitch or config.TTS_PITCH
+    rate = body.rate or config.TTS_RATE
+    if not _TTS_VOICE_RE.match(voice):
+        raise HTTPException(422, "Неизвестный голос")
+    if not (_TTS_PROSODY_RE.match(pitch) and pitch.endswith("Hz")) or not (
+            _TTS_PROSODY_RE.match(rate) and rate.endswith("%")):
+        raise HTTPException(422, "pitch — вида +6Hz, rate — вида +3%")
+    text = body.text.strip()
+    key = hashlib.sha256(f"{voice}|{pitch}|{rate}|{text}".encode()).hexdigest()
+    audio = _tts_cache.get(key)
+    if audio is None:
+        last_error: Optional[BaseException] = None
+        # сервис Microsoft иногда рвёт соединение до первого звука — пробуем ещё раз
+        for attempt in range(3):
+            try:
+                buf = bytearray()
+                communicate = edge_tts.Communicate(text, voice, rate=rate, pitch=pitch)
+                async for chunk in communicate.stream():
+                    if chunk.get("type") == "audio":
+                        buf.extend(chunk["data"])
+                if buf:
+                    audio = bytes(buf)
+                    break
+            except Exception as e:  # noqa: BLE001
+                last_error = e
+                log.warning("edge-tts (%s), попытка %s: %r", voice, attempt + 1, e)
+                await asyncio.sleep(0.6 * (attempt + 1))
+        if audio is None:
+            raise HTTPException(502, "Сервис озвучки Microsoft не ответил. Попробуй ещё раз или выбери "
+                                     f"голос браузера. ({type(last_error).__name__ if last_error else 'нет звука'})")
+        _tts_cache[key] = audio
+        while len(_tts_cache) > 64:  # повторное «Озвучить» — мгновенно, память не пухнет
+            _tts_cache.popitem(last=False)
+    else:
+        _tts_cache.move_to_end(key)
+    return Response(audio, media_type="audio/mpeg", headers={"Cache-Control": "private, max-age=86400"})
+
+
+@app.get("/api/memory/categories")
+async def memory_categories() -> dict[str, str]:
+    return CATEGORY_LABELS
+
+
+# ───────────────────────── сессии ─────────────────────────
+
+@app.get("/api/sessions")
+async def sessions_list() -> list[dict[str, Any]]:
+    return db.list_sessions()
+
+
+@app.post("/api/sessions", status_code=201)
+async def sessions_create(body: SessionCreate) -> dict[str, Any]:
+    if body.preset_id is not None and not db.get_preset(body.preset_id):
+        raise HTTPException(404, "Пресет не найден")
+    return db.create_session(body.title, body.model, body.preset_id)
+
+
+@app.get("/api/sessions/{session_id}")
+async def sessions_get(session_id: str) -> dict[str, Any]:
+    session = db.get_session(session_id)
+    if not session:
+        raise HTTPException(404, "Сессия не найдена")
+    return {**session, "messages": db.get_messages(session_id)}
+
+
+@app.patch("/api/sessions/{session_id}")
+async def sessions_update(session_id: str, body: SessionUpdate) -> dict[str, Any]:
+    if body.preset_id is not None and not db.get_preset(body.preset_id):
+        raise HTTPException(404, "Пресет не найден")
+    session = db.update_session(session_id, body.model_dump(exclude_unset=True))
+    if not session:
+        raise HTTPException(404, "Сессия не найдена")
+    return session
+
+
+@app.delete("/api/sessions/{session_id}")
+async def sessions_delete(session_id: str) -> dict[str, bool]:
+    if not db.delete_session(session_id):
+        raise HTTPException(404, "Сессия не найдена")
+    return {"ok": True}
+
+
+@app.delete("/api/messages/{message_id}")
+async def messages_delete(message_id: int) -> dict[str, bool]:
+    if not db.delete_message(message_id):
+        raise HTTPException(404, "Сообщение не найдено")
+    return {"ok": True}
+
+
+# ───────────────────────── пресеты ─────────────────────────
+
+@app.get("/api/presets")
+async def presets_list() -> list[dict[str, Any]]:
+    return db.list_presets()
+
+
+@app.post("/api/presets", status_code=201)
+async def presets_create(body: PresetIn) -> dict[str, Any]:
+    try:
+        return db.create_preset(body.name, body.system_prompt, body.temperature, body.top_p, body.is_default)
+    except sqlite3.IntegrityError:
+        raise HTTPException(409, "Пресет с таким именем уже существует")
+
+
+@app.put("/api/presets/{preset_id}")
+async def presets_update(preset_id: int, body: PresetUpdate) -> dict[str, Any]:
+    try:
+        preset = db.update_preset(preset_id, body.model_dump(exclude_unset=True))
+    except sqlite3.IntegrityError:
+        raise HTTPException(409, "Пресет с таким именем уже существует")
+    if not preset:
+        raise HTTPException(404, "Пресет не найден")
+    return preset
+
+
+@app.post("/api/presets/{preset_id}/reset")
+async def presets_reset(preset_id: int) -> dict[str, Any]:
+    preset = db.reset_preset(preset_id)
+    if not preset:
+        raise HTTPException(400, "Сбросить можно только встроенный пресет")
+    return preset
+
+
+@app.delete("/api/presets/{preset_id}")
+async def presets_delete(preset_id: int) -> dict[str, bool]:
+    try:
+        ok = db.delete_preset(preset_id)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    if not ok:
+        raise HTTPException(404, "Пресет не найден")
+    return {"ok": True}
+
+
+# ───────────────────────── долгая память ─────────────────────────
+
+@app.get("/api/memory")
+async def memory_list(
+    q: Optional[str] = Query(None),
+    category: Optional[str] = Query(None),
+    active_only: bool = Query(False),
+) -> list[dict[str, Any]]:
+    return db.list_memory(q=q or None, category=category or None, active_only=active_only)
+
+
+@app.post("/api/memory", status_code=201)
+async def memory_create(body: MemoryIn) -> dict[str, Any]:
+    _check_category(body.category)
+    return db.create_memory(body.category, body.content, body.priority, body.pinned,
+                            body.is_active, body.source_message_id)
+
+
+@app.post("/api/memory/from-message/{message_id}", status_code=201)
+async def memory_from_message(message_id: int, category: str = "note") -> dict[str, Any]:
+    _check_category(category)
+    msg = db.get_message(message_id)
+    if not msg:
+        raise HTTPException(404, "Сообщение не найдено")
+    return db.create_memory(category, msg["content"][:8000], source_message_id=message_id)
+
+
+@app.put("/api/memory/{item_id}")
+async def memory_update(item_id: int, body: MemoryUpdate) -> dict[str, Any]:
+    _check_category(body.category)
+    item = db.update_memory(item_id, body.model_dump(exclude_unset=True))
+    if not item:
+        raise HTTPException(404, "Запись не найдена")
+    return item
+
+
+@app.delete("/api/memory/{item_id}")
+async def memory_delete(item_id: int) -> dict[str, bool]:
+    if not db.delete_memory(item_id):
+        raise HTTPException(404, "Запись не найдена")
+    return {"ok": True}
+
+
+@app.get("/api/memory/preview")
+async def memory_preview(q: str = "") -> dict[str, Any]:
+    """Что именно попадёт в системный контекст для запроса q."""
+    items = select_memory([q])
+    return {"count": len(items), "block": format_memory_block(items)}
+
+
+# ───────────────────────── чат и разбор ─────────────────────────
+
+def _sse(obj: dict[str, Any]) -> str:
+    return f"data: {json.dumps(obj, ensure_ascii=False)}\n\n"
+
+
+def _resolve_context(session_id: Optional[str], model: Optional[str], preset_id: Optional[int],
+                     force_new: bool = False) -> tuple[dict[str, Any], dict[str, Any], str]:
+    """Возвращает (сессия, пресет, модель); создаёт сессию при необходимости."""
+    session = None
+    if session_id and not force_new:
+        session = db.get_session(session_id)
+        if not session:
+            raise HTTPException(404, "Сессия не найдена")
+
+    preset = None
+    for pid in (preset_id, session["preset_id"] if session else None):
+        if pid is not None:
+            preset = db.get_preset(pid)
+            if preset:
+                break
+    if preset is None:
+        preset = db.get_default_preset()
+    if preset is None:
+        raise HTTPException(500, "Нет ни одного пресета")
+
+    chosen_model = model or (session["model"] if session else None) or llm.default_model()
+    if config.CLOUD_MODE and not llm.is_gemini(chosen_model):
+        # в облаке Ollama нет: старый чат с локальной моделью продолжаем на Gemini
+        chosen_model = llm.default_model()
+
+    if session is None:
+        session = db.create_session(model=chosen_model, preset_id=preset["id"])
+    elif session["model"] != chosen_model or session["preset_id"] != preset["id"]:
+        session = db.update_session(session["id"], {"model": chosen_model, "preset_id": preset["id"]}) or session
+    return session, preset, chosen_model
+
+
+def _make_title(text: str) -> str:
+    line = " ".join(text.replace("#", " ").replace("*", " ").split())
+    return (line[:60] + "…") if len(line) > 60 else (line or db.DEFAULT_TITLE)
+
+
+def _build_system(preset: dict[str, Any], query_texts: list[str], use_memory: bool,
+                  extra: Optional[str], chat_context: Optional[str] = None,
+                  model: Optional[str] = None) -> tuple[str, int]:
+    parts = [preset["system_prompt"].strip(), CORE_RULES.strip()]
+    if chat_context:
+        # сводка начала чата меняется редко — ставим её до переменной части (память/инструкции)
+        parts.append(chat_context.strip())
+    mem_count = 0
+    if use_memory:
+        items = select_memory(query_texts)
+        mem_count = len(items)
+        block = format_memory_block(items)
+        if block:
+            parts.append(block)
+    if extra:
+        parts.append(extra.strip())
+    if model and llm.is_gemini(model):
+        # облачная модель любит тон «вежливого психолога» — жёстко держим стиль DARK
+        parts.append(GEMINI_RULES.strip())
+    # малые модели (3b) лучше держат правило, стоящее последним
+    parts.append(STYLE_REMINDER)
+    return "\n\n".join(parts), mem_count
+
+
+def _approx_tokens(text: str) -> int:
+    """Грубая оценка токенов для qwen: кириллица ~2.3 симв/токен, латиница ~4
+    (сверено с prompt_eval_count Ollama — оценка чуть с запасом)."""
+    cyr = sum(1 for ch in text if "Ѐ" <= ch <= "ӿ")
+    return int(cyr / 2.3 + (len(text) - cyr) / 4) + 4
+
+
+def _fit_history(history: list[dict[str, Any]], system_prompt: str,
+                 model: Optional[str] = None) -> list[dict[str, Any]]:
+    """Оставляет самые свежие сообщения, которые помещаются в окно NUM_CTX
+    (за вычетом системного промпта и резерва под ответ). Последнее сообщение — всегда."""
+    budget = llm.context_window(model or "") - config.RESPONSE_RESERVE - _approx_tokens(system_prompt)
+    kept: list[dict[str, Any]] = []
+    used = 0
+    for msg in reversed(history):
+        cost = _approx_tokens(msg["content"])
+        if kept and used + cost > budget:
+            break
+        kept.append(msg)
+        used += cost
+    kept.reverse()
+    # история для модели должна начинаться с реплики пользователя
+    while len(kept) > 1 and kept[0]["role"] != "user":
+        kept.pop(0)
+    return kept
+
+
+# ─────────── память чата: весь диалог = сводка начала + хвост целиком ───────────
+
+FIRST_MSG_MAX_TOKENS = 400        # первое сообщение чата дословно (если уже ушло в сводку)
+ASSISTANT_IN_SUMMARY_TOKENS = 150  # от длинных ответов DARK для сводки достаточно начала
+PART_MAX_TOKENS = 260              # пересказ одной порции старых сообщений
+_fold_locks: dict[str, asyncio.Lock] = {}
+
+
+def _clip_tokens(text: str, max_tokens: int) -> str:
+    """Обрезает текст примерно до max_tokens, сохраняя начало и конец."""
+    tokens = _approx_tokens(text)
+    if tokens <= max_tokens:
+        return text
+    keep = max(40, int(len(text) * max_tokens / tokens))
+    head = int(keep * 0.7)
+    return f"{text[:head].rstrip()} […] {text[len(text) - (keep - head):].lstrip()}"
+
+
+def _chat_context_block(session_id: str, summary: str, upto: int) -> Optional[str]:
+    if upto <= 0:
+        return None
+    parts = [CHAT_SUMMARY_HEADER]
+    first = db.get_first_user_message(session_id)
+    if first and first["id"] <= upto:
+        parts.append("Первое сообщение человека в этом чате (дословно):\n«"
+                     + _clip_tokens(first["content"].strip(), FIRST_MSG_MAX_TOKENS) + "»")
+    if summary.strip():
+        parts.append("Сводка ранних сообщений:\n" + summary.strip())
+    return "\n\n".join(parts)
+
+
+def _plan_context(session_id: str, preset: dict[str, Any], use_memory: bool,
+                  extra: Optional[str], model: str) -> dict[str, Any]:
+    """Собирает контекст: сводка начала чата + все сообщения после неё.
+    Если хвост не влезает в окно — возвращает в fold самые старые сообщения для сжатия."""
+    sess = db.get_session(session_id) or {}
+    summary, upto = sess.get("chat_summary") or "", int(sess.get("summary_upto") or 0)
+    history = db.get_messages_after(session_id, upto)
+    ctx_block = _chat_context_block(session_id, summary, upto)
+    system, mem_count = _build_system(preset, [m["content"] for m in history[-4:]],
+                                      use_memory, extra, ctx_block, model)
+    plan = {"system": system, "history": history, "mem_count": mem_count, "fold": [],
+            "summary": summary, "upto": upto}
+    window = llm.context_window(model)
+    budget = window - config.RESPONSE_RESERVE - _approx_tokens(system)
+    costs = [_approx_tokens(m["content"]) for m in history]
+    if sum(costs) <= budget:
+        return plan
+
+    # Хвост не влезает: сжимаем старые сообщения с запасом, чтобы следующее сжатие было не скоро.
+    ctx_now = _approx_tokens(ctx_block) if ctx_block else 0
+    ctx_future = (_approx_tokens(CHAT_SUMMARY_HEADER) + config.SUMMARY_MAX_TOKENS + PART_MAX_TOKENS
+                  + FIRST_MSG_MAX_TOKENS + 40)
+    room = window - config.RESPONSE_RESERVE - (_approx_tokens(system) - ctx_now) - ctx_future
+    target = max(256, int(room * config.SUMMARY_KEEP_RATIO))
+    keep_from, used = len(history) - 1, costs[-1]
+    while keep_from > 0 and used + costs[keep_from - 1] <= target:
+        keep_from -= 1
+        used += costs[keep_from]
+    while keep_from < len(history) - 1 and history[keep_from]["role"] != "user":
+        keep_from += 1  # хвост для модели начинается с реплики человека
+    plan["fold"] = history[:keep_from]
+    if not plan["fold"]:  # одно гигантское сообщение — сжимать нечего, режем как раньше
+        plan["history"] = _fit_history(history, system, model)
+    return plan
+
+
+def _summary_line(msg: dict[str, Any], limit: int) -> str:
+    if msg["role"] == "user":
+        return "[Человек]: " + _clip_tokens(msg["content"].strip(), limit)
+    return "[DARK]: " + _clip_tokens(msg["content"].strip(), min(limit, ASSISTANT_IN_SUMMARY_TOKENS))
+
+
+async def _llm_once(system: str, user: str, model: str, max_tokens: int) -> Optional[str]:
+    return await llm.complete(model, system, user, max_tokens=max_tokens, temperature=0.2)
+
+
+async def _fold_messages(session_id: str, fold: list[dict[str, Any]], model: str) -> bool:
+    """Сжимает сообщения fold в накопительную сводку чата.
+    Каждая порция пересказывается отдельно и дописывается в конец сводки (малая модель не
+    теряет старое, как при переписывании целиком); когда сводка перерастает лимит — она ужимается.
+    Прогресс сохраняется в БД после каждой порции."""
+    lock = _fold_locks.setdefault(session_id, asyncio.Lock())
+    async with lock:
+        sess = db.get_session(session_id) or {}
+        summary, upto = sess.get("chat_summary") or "", int(sess.get("summary_upto") or 0)
+        pending = [m for m in fold if m["id"] > upto]  # параллельный запрос мог уже сжать часть
+        part_system = SUMMARIZE_SYSTEM.format(max_words=int(PART_MAX_TOKENS * 0.4))
+        # порция под окно модели; у Gemini окно огромное — но порции всё равно разумные
+        room = min(llm.context_window(model), 24000) - _approx_tokens(part_system) - PART_MAX_TOKENS - 200
+        while pending:
+            lines, used, last_id = [], 0, upto
+            for m in pending:
+                line = _summary_line(m, int(room * 0.9))
+                cost = _approx_tokens(line)
+                if lines and used + cost > room:
+                    break
+                lines.append(line)
+                used += cost
+                last_id = m["id"]
+            part = await _llm_once(part_system, "Старые сообщения чата по порядку:\n\n" + "\n\n".join(lines),
+                                   model, PART_MAX_TOKENS)
+            if part is None:
+                return False
+            summary = f"{summary}\n{part}".strip() if summary else part
+            if _approx_tokens(summary) > config.SUMMARY_MAX_TOKENS:
+                target = int(config.SUMMARY_MAX_TOKENS * 0.6)
+                compact = await _llm_once(COMPACT_SYSTEM.format(max_words=int(target * 0.4)), summary,
+                                          model, target + 100)
+                # ужатие не удалось или модель выкинула почти всё — оставляем свежую часть сводки
+                if compact and _approx_tokens(compact) > target * 0.25:
+                    summary = compact
+                else:
+                    summary = _clip_tokens(summary, config.SUMMARY_MAX_TOKENS)
+            upto = last_id
+            db.set_session_summary(session_id, summary, upto)
+            log.info("Сводка чата %s: сжато до сообщения #%s (%s ток.)", session_id[:8], upto,
+                     _approx_tokens(summary))
+            pending = [m for m in pending if m["id"] > upto]
+        return True
+
+
+async def _classify_conversation(text: str, model: str) -> Optional[str]:
+    """Шаг 1 разбора: «casual» (бытовуха), «conflict» или None, если модель не ответила."""
+    answer = await llm.complete(model, CLASSIFY_SYSTEM, text[:6000], max_tokens=6, temperature=0,
+                                timeout=min(90.0, config.FIRST_TOKEN_TIMEOUT))
+    if answer is None:
+        log.warning("Классификатор переписки не ответил (%s)", model)
+        return None
+    answer = answer.upper()
+    if "КОНФЛИКТ" in answer or "CONFLICT" in answer:
+        return "conflict"
+    if "БЫТ" in answer or "CASUAL" in answer:
+        return "casual"
+    log.warning("Классификатор вернул непонятный ответ: %r", answer)
+    return None
+
+
+async def _conversation_mode(text: str, model: str) -> tuple[str, Optional[str], dict[str, Any]]:
+    """Шаг 2: инструкция и параметры генерации под тип переписки."""
+    if llm.is_gemini(model):
+        # Gemini сама отличает бытовуху от конфликта (плюс GEMINI_RULES); отдельный запрос-классификатор
+        # съел бы лишний запрос из дневной квоты бесплатного ключа
+        return ANALYSIS_INSTRUCTIONS, "auto", {"thinking": config.GEMINI_THINKING_ANALYSIS}
+    mode = await _classify_conversation(text, model)
+    if mode == "casual":
+        # короткая выжимка: ограничиваем длину и обрываем, если модель начнёт «продолжать» чат
+        return CASUAL_INSTRUCTIONS, mode, {"num_predict": 220, "max_output_tokens": 2048,
+                                           "stop": ["\nuser", "\nЯ:", "<|im_start|>"]}
+    if mode == "conflict":
+        return CONFLICT_INSTRUCTIONS, mode, {"thinking": config.GEMINI_THINKING_ANALYSIS}
+    return ANALYSIS_INSTRUCTIONS, "auto", {}
+
+
+def _stream_reply(session: dict[str, Any], preset: dict[str, Any], model: str, user_content: str,
+                  kind: str, use_memory: bool, extra_system: Optional[str] = None,
+                  temperature: Optional[float] = None, top_p: Optional[float] = None,
+                  title_hint: Optional[str] = None, classify_text: Optional[str] = None) -> StreamingResponse:
+    """Сохраняет вопрос и стримит ответ. Всё долгое (классификация переписки, сжатие начала чата,
+    ожидание Ollama) идёт внутри стрима: клиент сразу получает события и не висит молча.
+    Любая ошибка превращается в SSE-событие error, после которого стрим закрывается."""
+    session_id = session["id"]
+    user_msg_id = db.add_message(session_id, "user", user_content, kind=kind)
+
+    title = session["title"]
+    if title == db.DEFAULT_TITLE:
+        title = _make_title(title_hint or user_content)
+        db.update_session(session_id, {"title": title})
+
+    async def wait_with_pings(coro: Any, status: Optional[str] = None) -> AsyncIterator[Any]:
+        """Выполняет coro, раз в 10 с отдавая клиенту ping; последним элементом — результат."""
+        task = asyncio.create_task(coro)
+        try:
+            while not task.done():
+                await asyncio.wait({task}, timeout=10)
+                if not task.done():
+                    yield ": ping\n\n"
+            yield ("result", task.result())
+        finally:
+            if not task.done():
+                task.cancel()
+
+    async def pump(system: str, history: list[dict[str, Any]], opts: dict[str, Any],
+                   queue: asyncio.Queue) -> None:
+        """Читает поток модели (Ollama или Gemini) и складывает события в очередь, в конце — end."""
+        try:
+            async for event in llm.stream_chat(
+                model, system, history,
+                temperature=preset["temperature"] if temperature is None else temperature,
+                top_p=preset["top_p"] if top_p is None else top_p,
+                options=opts,
+            ):
+                await queue.put(event)
+                if event[0] in ("done", "error"):
+                    return
+            await queue.put(("error", "Модель оборвала ответ"))
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001 — любая неожиданность должна дойти до клиента
+            log.exception("Сбой при чтении ответа модели")
+            await queue.put(("error", f"Внутренняя ошибка сервера: {e}"))
+        finally:
+            queue.put_nowait(("end", None))
+
+    async def generate() -> AsyncIterator[str]:
+        parts: list[str] = []
+        assistant_id: Optional[int] = None
+        used_model = model  # может смениться при фоллбэке Gemini
+        pump_task: Optional[asyncio.Task] = None
+        error: Optional[str] = None
+        stats: dict[str, Any] = {}
+        try:
+            try:
+                yield _sse({
+                    "type": "meta",
+                    "session_id": session_id,
+                    "title": title,
+                    "user_message_id": user_msg_id,
+                    "model": model,
+                    "preset_id": preset["id"],
+                })
+
+                # 1) переписка: бытовуха или конфликт (короткий отдельный запрос к модели)
+                extra, mode, opts = extra_system, None, {}
+                if classify_text:
+                    yield _sse({"type": "status", "message": "Читаю переписку…"})
+                    async for item in wait_with_pings(_conversation_mode(classify_text, model)):
+                        if isinstance(item, tuple):
+                            extra, mode, opts = item[1]
+                        else:
+                            yield item
+
+                # 2) контекст: весь чат; что не влезает в окно — сжимаем в сводку
+                plan = _plan_context(session_id, preset, use_memory, extra, model)
+                for _ in range(3):
+                    if not plan["fold"]:
+                        break
+                    yield _sse({"type": "status", "message": "Сжимаю начало чата в сводку, чтобы ничего не забыть…"})
+                    ok = False
+                    try:
+                        async for item in wait_with_pings(_fold_messages(session_id, plan["fold"], model)):
+                            if isinstance(item, tuple):
+                                ok = item[1]
+                            else:
+                                yield item
+                    except Exception:  # noqa: BLE001 — без сводки ответим по обрезанной истории
+                        log.exception("Сжатие начала чата не удалось")
+                    plan = _plan_context(session_id, preset, use_memory, extra, model)
+                    if not ok:
+                        break
+                if plan["fold"]:  # сводку собрать не вышло — хотя бы не переполняем окно
+                    plan["history"] = _fit_history(plan["history"], plan["system"], model)
+                history = plan["history"]
+                yield _sse({
+                    "type": "context",
+                    "memory_used": plan["mem_count"],
+                    "analysis_mode": mode,
+                    "summarized_upto": plan["upto"],
+                    "summary_used": plan["upto"] > 0,
+                    "in_window": len(history),
+                })
+
+                # 3) ответ модели: читаем поток в отдельной задаче, чтобы видеть «тишину»
+                queue: asyncio.Queue = asyncio.Queue()
+                pump_task = asyncio.create_task(pump(plan["system"], history, opts or {}, queue))
+                loop = asyncio.get_running_loop()
+                started = loop.time()
+                while True:
+                    try:
+                        kind_, value = await asyncio.wait_for(queue.get(), timeout=10)
+                    except asyncio.TimeoutError:
+                        waited = int(loop.time() - started)
+                        if not parts:
+                            cloud = llm.is_gemini(model)
+                            if waited >= (config.GEMINI_TIMEOUT + 10 if cloud else config.FIRST_TOKEN_TIMEOUT):
+                                error = (f"Gemini не начал отвечать за {waited} с — проверь интернет или выбери "
+                                         "другую модель." if cloud else
+                                         f"Модель не начала отвечать за {waited} с. Ollama занята другим запросом "
+                                         "или не может загрузить модель — проверь «ollama ps» и попробуй ещё раз.")
+                                break
+                            if waited >= 20:
+                                yield _sse({"type": "status", "message": (
+                                    f"Жду ответ Gemini ({waited} с): модель думает над длинным контекстом…" if cloud else
+                                    f"Жду модель ({waited} с): Ollama загружает её или считает длинный контекст…")})
+                        yield ": ping\n\n"
+                        continue
+                    if kind_ == "token":
+                        parts.append(value)
+                        yield _sse({"type": "token", "content": value})
+                    elif kind_ == "switch":
+                        # Gemini: лимит/перегрузка — сервер сам перешёл на следующую модель из списка
+                        used_model = value["to"]
+                        yield _sse({"type": "status", "message":
+                                    f"{value['from']}: {value['reason']} — переключаюсь на {value['to']}…"})
+                        yield _sse({"type": "model_switch", **value})
+                    elif kind_ == "done":
+                        stats = value
+                    elif kind_ == "error":
+                        error = value
+                    elif kind_ == "end":
+                        break
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001 — интерфейс не должен висеть ни при какой ошибке
+                log.exception("Сбой при подготовке ответа")
+                error = f"Внутренняя ошибка сервера: {e}"
+
+            # итог: сохраняем ответ и обязательно закрываем стрим событием error или done
+            text = "".join(parts).strip()
+            if text:
+                assistant_id = db.add_message(session_id, "assistant", text, kind=kind, model=used_model)
+            if error and not text:
+                # ответа нет — убираем сообщение пользователя, чтобы его можно было отправить повторно
+                db.delete_message(user_msg_id)
+                yield _sse({"type": "error", "message": error, "user_message_removed": True})
+                return
+            if error:
+                yield _sse({"type": "error", "message": error, "user_message_removed": False})
+            yield _sse({"type": "done", "assistant_message_id": assistant_id, "stats": stats})
+        finally:
+            if pump_task is not None and not pump_task.done():
+                pump_task.cancel()  # клиент ушёл — Ollama больше не нужна
+            # клиент оборвал соединение (кнопка «Стоп») — сохраняем то, что успели сгенерировать
+            if assistant_id is None:
+                partial = "".join(parts).strip()
+                if partial and not error:
+                    db.add_message(session_id, "assistant", partial + "\n\n_[ответ прерван]_",
+                                   kind=kind, model=used_model)
+
+    return StreamingResponse(
+        generate(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "Connection": "keep-alive"},
+    )
+
+
+@app.post("/api/chat/stream")
+async def chat_stream(body: ChatRequest) -> StreamingResponse:
+    session, preset, model = _resolve_context(body.session_id, body.model, body.preset_id)
+    message = body.message.strip()
+    # переписка, вставленная прямо в чат: в стриме сначала определяем, бытовуха это или конфликт
+    return _stream_reply(session, preset, model, message, kind="chat", use_memory=body.use_memory,
+                         temperature=body.temperature, top_p=body.top_p,
+                         classify_text=message if looks_like_conversation(message) else None)
+
+
+@app.post("/api/analyze/stream")
+async def analyze_stream(body: AnalyzeRequest) -> StreamingResponse:
+    session, preset, model = _resolve_context(body.session_id, body.model, body.preset_id,
+                                              force_new=body.new_session)
+    content = build_analysis_message(body.conversation, body.goal, body.context)
+    hint = f"Разбор: {body.goal.strip()}" if body.goal.strip() else "Разбор переписки"
+    to_classify = body.conversation.strip()
+    if body.goal.strip() or body.context.strip():
+        to_classify += f"\n\n(Цель человека: {body.goal.strip() or 'не указана'}. Контекст: {body.context.strip() or 'нет'})"
+    return _stream_reply(session, preset, model, content, kind="analysis", use_memory=body.use_memory,
+                         title_hint=hint, classify_text=to_classify)
+
+
+# ───────────────────────── веб-клиент и PWA ─────────────────────────
+# На Windows MIME-типы берутся из реестра: .webmanifest там обычно нет, а .js бывает text/plain —
+# тогда браузер не примет манифест и не зарегистрирует Service Worker. Задаём типы явно.
+mimetypes.add_type("application/manifest+json", ".webmanifest")
+mimetypes.add_type("text/javascript", ".js")
+mimetypes.add_type("text/css", ".css")
+mimetypes.add_type("image/png", ".png")
+
+
+@app.get("/sw.js", include_in_schema=False)
+async def service_worker() -> FileResponse:
+    # no-cache: браузер всегда сверяет sw.js с сервером, поэтому обновления оболочки доходят сразу
+    return FileResponse(config.CLIENT_DIR / "sw.js", media_type="text/javascript; charset=utf-8",
+                        headers={"Cache-Control": "no-cache", "Service-Worker-Allowed": "/"})
+
+
+@app.get("/manifest.webmanifest", include_in_schema=False)
+async def web_manifest() -> FileResponse:
+    return FileResponse(config.CLIENT_DIR / "manifest.webmanifest",
+                        media_type="application/manifest+json; charset=utf-8",
+                        headers={"Cache-Control": "no-cache"})
+
+
+# Монтируется последним, чтобы не перекрывать /api/*
+class ShellStatic(StaticFiles):
+    """Оболочка (HTML/JS/CSS) всегда сверяется с сервером (ETag → 304), иначе после обновления браузер
+    может взять старый index.html из кэша вместе с новым app.js. Иконки кэшируются надолго."""
+
+    async def get_response(self, path: str, scope: Any) -> Any:
+        resp = await super().get_response(path, scope)
+        resp.headers["Cache-Control"] = ("public, max-age=604800" if path.replace("\\", "/").startswith("icons/")
+                                         else "no-cache")
+        return resp
+
+
+app.mount("/", ShellStatic(directory=config.CLIENT_DIR, html=True), name="client")

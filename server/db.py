@@ -1,0 +1,466 @@
+"""Слой хранения: SQLite с автосозданием таблиц и базовых пресетов."""
+from __future__ import annotations
+
+import hashlib
+import sqlite3
+import uuid
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from typing import Any, Iterator, Optional
+
+from . import config
+from .prompts import DEFAULT_PRESETS, LEGACY_SLUGS, PREVIOUS_PROMPT_HASHES
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS presets (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    slug          TEXT UNIQUE,
+    name          TEXT NOT NULL UNIQUE,
+    system_prompt TEXT NOT NULL,
+    temperature   REAL NOT NULL DEFAULT 0.7,
+    top_p         REAL NOT NULL DEFAULT 0.9,
+    is_default    INTEGER NOT NULL DEFAULT 0,
+    is_builtin    INTEGER NOT NULL DEFAULT 0,
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    id         TEXT PRIMARY KEY,
+    title      TEXT NOT NULL DEFAULT 'Новый чат',
+    model      TEXT,
+    preset_id  INTEGER REFERENCES presets(id) ON DELETE SET NULL,
+    chat_summary TEXT NOT NULL DEFAULT '',
+    summary_upto INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    role       TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'system')),
+    content    TEXT NOT NULL,
+    kind       TEXT NOT NULL DEFAULT 'chat',
+    model      TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id);
+
+CREATE TABLE IF NOT EXISTS memory_items (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    category          TEXT NOT NULL DEFAULT 'fact',
+    content           TEXT NOT NULL,
+    priority          INTEGER NOT NULL DEFAULT 5,
+    pinned            INTEGER NOT NULL DEFAULT 0,
+    is_active         INTEGER NOT NULL DEFAULT 1,
+    source_message_id INTEGER,
+    created_at        TEXT NOT NULL,
+    updated_at        TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_memory_active ON memory_items(is_active, pinned, priority);
+"""
+
+DEFAULT_TITLE = "Новый чат"
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+@contextmanager
+def get_conn() -> Iterator[sqlite3.Connection]:
+    conn = sqlite3.connect(config.DB_PATH, timeout=30)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def _row(row: Optional[sqlite3.Row]) -> Optional[dict[str, Any]]:
+    return dict(row) if row is not None else None
+
+
+def _rows(rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
+    return [dict(r) for r in rows]
+
+
+def _bools(item: Optional[dict[str, Any]], *keys: str) -> Optional[dict[str, Any]]:
+    if item is None:
+        return None
+    for k in keys:
+        if k in item:
+            item[k] = bool(item[k])
+    return item
+
+
+# ───────────────────────── init ─────────────────────────
+
+def init_db() -> None:
+    config.DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with get_conn() as conn:
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.executescript(SCHEMA)
+        _migrate_session_summary(conn)
+        ts = now()
+        for p in DEFAULT_PRESETS:
+            exists = conn.execute("SELECT 1 FROM presets WHERE slug = ?", (p["slug"],)).fetchone()
+            if exists:
+                continue
+            name = p["name"]
+            # если пользователь занял имя своим пресетом — не падаем
+            if conn.execute("SELECT 1 FROM presets WHERE name = ?", (name,)).fetchone():
+                name = f"{name} (DARK)"
+            if p["is_default"]:
+                # новый встроенный пресет по умолчанию становится основным (однократно, при создании)
+                conn.execute("UPDATE presets SET is_default = 0")
+            conn.execute(
+                """INSERT INTO presets (slug, name, system_prompt, temperature, top_p,
+                                        is_default, is_builtin, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)""",
+                (p["slug"], name, p["system_prompt"], p["temperature"], p["top_p"],
+                 int(p["is_default"]), ts, ts),
+            )
+        _migrate_legacy_presets(conn)
+        _upgrade_builtin_prompts(conn)
+        _ensure_default(conn)
+
+
+def _migrate_session_summary(conn: sqlite3.Connection) -> None:
+    """Добавляет в старую таблицу sessions поля накопительной сводки (чаты не трогает).
+    chat_summary — сжатый пересказ старых сообщений, summary_upto — id последнего
+    сообщения, которое уже вошло в сводку (0 — сводки нет)."""
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
+    if "chat_summary" not in cols:
+        conn.execute("ALTER TABLE sessions ADD COLUMN chat_summary TEXT NOT NULL DEFAULT ''")
+    if "summary_upto" not in cols:
+        conn.execute("ALTER TABLE sessions ADD COLUMN summary_upto INTEGER NOT NULL DEFAULT 0")
+
+
+def _prompt_hash(text: str) -> str:
+    return hashlib.sha256(text.strip().encode("utf-8")).hexdigest()
+
+
+def _upgrade_builtin_prompts(conn: sqlite3.Connection) -> None:
+    """Обновляет промпт встроенного пресета до текущей версии, если в базе лежит
+    одна из прошлых встроенных версий (т.е. пользователь его не редактировал)."""
+    for p in DEFAULT_PRESETS:
+        old_hashes = PREVIOUS_PROMPT_HASHES.get(p["slug"], set())
+        if not old_hashes:
+            continue
+        row = conn.execute("SELECT id, system_prompt FROM presets WHERE slug = ?", (p["slug"],)).fetchone()
+        if row is None or _prompt_hash(row["system_prompt"]) not in old_hashes:
+            continue
+        conn.execute(
+            "UPDATE presets SET system_prompt = ?, temperature = ?, top_p = ?, updated_at = ? WHERE id = ?",
+            (p["system_prompt"], p["temperature"], p["top_p"], now(), row["id"]),
+        )
+
+
+def _migrate_legacy_presets(conn: sqlite3.Connection) -> None:
+    """Удаляет встроенные пресеты прошлых версий; их чаты переводит на основной пресет."""
+    placeholders = ", ".join("?" for _ in LEGACY_SLUGS)
+    legacy = [r["id"] for r in conn.execute(
+        f"SELECT id FROM presets WHERE slug IN ({placeholders})", LEGACY_SLUGS).fetchall()]
+    if not legacy:
+        return
+    main_slug = next(p["slug"] for p in DEFAULT_PRESETS if p["is_default"])
+    main = conn.execute("SELECT id FROM presets WHERE slug = ?", (main_slug,)).fetchone()
+    ids = ", ".join("?" for _ in legacy)
+    if main is not None:
+        conn.execute(f"UPDATE sessions SET preset_id = ? WHERE preset_id IN ({ids})", (main["id"], *legacy))
+    conn.execute(f"DELETE FROM presets WHERE id IN ({ids})", legacy)
+
+
+def _ensure_default(conn: sqlite3.Connection) -> None:
+    if conn.execute("SELECT 1 FROM presets WHERE is_default = 1").fetchone():
+        return
+    slug = next((p["slug"] for p in DEFAULT_PRESETS if p["is_default"]), None)
+    row = None
+    if slug:
+        row = conn.execute("SELECT id FROM presets WHERE slug = ?", (slug,)).fetchone()
+    if row is None:
+        row = conn.execute("SELECT id FROM presets ORDER BY id LIMIT 1").fetchone()
+    if row is not None:
+        conn.execute("UPDATE presets SET is_default = 1 WHERE id = ?", (row["id"],))
+
+
+# ───────────────────────── presets ─────────────────────────
+
+def _preset(item: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    return _bools(item, "is_default", "is_builtin")
+
+
+def list_presets() -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute("SELECT * FROM presets ORDER BY is_builtin DESC, id").fetchall()
+    return [_preset(r) for r in _rows(rows)]
+
+
+def get_preset(preset_id: int) -> Optional[dict[str, Any]]:
+    with get_conn() as conn:
+        return _preset(_row(conn.execute("SELECT * FROM presets WHERE id = ?", (preset_id,)).fetchone()))
+
+
+def get_default_preset() -> Optional[dict[str, Any]]:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM presets WHERE is_default = 1 LIMIT 1").fetchone()
+        if row is None:
+            row = conn.execute("SELECT * FROM presets ORDER BY id LIMIT 1").fetchone()
+        return _preset(_row(row))
+
+
+def create_preset(name: str, system_prompt: str, temperature: float, top_p: float,
+                  is_default: bool = False) -> dict[str, Any]:
+    ts = now()
+    with get_conn() as conn:
+        if is_default:
+            conn.execute("UPDATE presets SET is_default = 0")
+        cur = conn.execute(
+            """INSERT INTO presets (name, system_prompt, temperature, top_p, is_default,
+                                    is_builtin, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, 0, ?, ?)""",
+            (name.strip(), system_prompt, temperature, top_p, int(is_default), ts, ts),
+        )
+        _ensure_default(conn)
+        new_id = cur.lastrowid
+    return get_preset(new_id)  # type: ignore[return-value]
+
+
+def update_preset(preset_id: int, fields: dict[str, Any]) -> Optional[dict[str, Any]]:
+    allowed = {"name", "system_prompt", "temperature", "top_p", "is_default"}
+    data = {k: v for k, v in fields.items() if k in allowed and v is not None}
+    with get_conn() as conn:
+        if not conn.execute("SELECT 1 FROM presets WHERE id = ?", (preset_id,)).fetchone():
+            return None
+        if data.get("is_default"):
+            conn.execute("UPDATE presets SET is_default = 0")
+        if "is_default" in data:
+            data["is_default"] = int(bool(data["is_default"]))
+        if "name" in data:
+            data["name"] = str(data["name"]).strip()
+        if data:
+            data["updated_at"] = now()
+            sets = ", ".join(f"{k} = ?" for k in data)
+            conn.execute(f"UPDATE presets SET {sets} WHERE id = ?", (*data.values(), preset_id))
+        _ensure_default(conn)
+    return get_preset(preset_id)
+
+
+def reset_preset(preset_id: int) -> Optional[dict[str, Any]]:
+    preset = get_preset(preset_id)
+    if not preset or not preset.get("slug"):
+        return None
+    base = next((p for p in DEFAULT_PRESETS if p["slug"] == preset["slug"]), None)
+    if base is None:
+        return None
+    return update_preset(preset_id, {
+        "system_prompt": base["system_prompt"],
+        "temperature": base["temperature"],
+        "top_p": base["top_p"],
+    })
+
+
+def delete_preset(preset_id: int) -> bool:
+    with get_conn() as conn:
+        total = conn.execute("SELECT COUNT(*) AS c FROM presets").fetchone()["c"]
+        if total <= 1:
+            raise ValueError("Нельзя удалить последний пресет")
+        cur = conn.execute("DELETE FROM presets WHERE id = ?", (preset_id,))
+        _ensure_default(conn)
+        return cur.rowcount > 0
+
+
+# ───────────────────────── sessions ─────────────────────────
+
+def list_sessions() -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            """SELECT s.*, (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id) AS message_count
+               FROM sessions s ORDER BY s.updated_at DESC, s.created_at DESC"""
+        ).fetchall()
+    return _rows(rows)
+
+
+def get_session(session_id: str) -> Optional[dict[str, Any]]:
+    with get_conn() as conn:
+        return _row(conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone())
+
+
+def create_session(title: Optional[str] = None, model: Optional[str] = None,
+                   preset_id: Optional[int] = None) -> dict[str, Any]:
+    sid = uuid.uuid4().hex
+    ts = now()
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO sessions (id, title, model, preset_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (sid, (title or DEFAULT_TITLE).strip() or DEFAULT_TITLE, model, preset_id, ts, ts),
+        )
+    return get_session(sid)  # type: ignore[return-value]
+
+
+def update_session(session_id: str, fields: dict[str, Any]) -> Optional[dict[str, Any]]:
+    allowed = {"title", "model", "preset_id"}
+    data = {k: v for k, v in fields.items() if k in allowed and v is not None}
+    if "title" in data:
+        data["title"] = str(data["title"]).strip()[:200] or DEFAULT_TITLE
+    with get_conn() as conn:
+        if not conn.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)).fetchone():
+            return None
+        if data:
+            data["updated_at"] = now()
+            sets = ", ".join(f"{k} = ?" for k in data)
+            conn.execute(f"UPDATE sessions SET {sets} WHERE id = ?", (*data.values(), session_id))
+    return get_session(session_id)
+
+
+def delete_session(session_id: str) -> bool:
+    with get_conn() as conn:
+        return conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,)).rowcount > 0
+
+
+# ───────────────────────── messages ─────────────────────────
+
+def add_message(session_id: str, role: str, content: str, kind: str = "chat",
+                model: Optional[str] = None) -> int:
+    ts = now()
+    with get_conn() as conn:
+        cur = conn.execute(
+            "INSERT INTO messages (session_id, role, content, kind, model, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (session_id, role, content, kind, model, ts),
+        )
+        conn.execute("UPDATE sessions SET updated_at = ? WHERE id = ?", (ts, session_id))
+        return int(cur.lastrowid)
+
+
+def get_messages(session_id: str) -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM messages WHERE session_id = ? ORDER BY id", (session_id,)
+        ).fetchall()
+    return _rows(rows)
+
+
+def get_recent_messages(session_id: str, limit: int) -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            """SELECT * FROM messages WHERE session_id = ? AND role IN ('user', 'assistant')
+               ORDER BY id DESC LIMIT ?""",
+            (session_id, limit),
+        ).fetchall()
+    return list(reversed(_rows(rows)))
+
+
+def get_messages_after(session_id: str, after_id: int) -> list[dict[str, Any]]:
+    """Все реплики чата (user/assistant) с id > after_id — то, что ещё не вошло в сводку."""
+    with get_conn() as conn:
+        rows = conn.execute(
+            """SELECT * FROM messages WHERE session_id = ? AND role IN ('user', 'assistant') AND id > ?
+               ORDER BY id""",
+            (session_id, after_id),
+        ).fetchall()
+    return _rows(rows)
+
+
+def get_first_user_message(session_id: str) -> Optional[dict[str, Any]]:
+    with get_conn() as conn:
+        return _row(conn.execute(
+            "SELECT * FROM messages WHERE session_id = ? AND role = 'user' ORDER BY id LIMIT 1",
+            (session_id,),
+        ).fetchone())
+
+
+def set_session_summary(session_id: str, summary: str, upto: int) -> None:
+    with get_conn() as conn:
+        conn.execute("UPDATE sessions SET chat_summary = ?, summary_upto = ? WHERE id = ?",
+                     (summary, upto, session_id))
+
+
+def get_message(message_id: int) -> Optional[dict[str, Any]]:
+    with get_conn() as conn:
+        return _row(conn.execute("SELECT * FROM messages WHERE id = ?", (message_id,)).fetchone())
+
+
+def delete_message(message_id: int) -> bool:
+    with get_conn() as conn:
+        row = conn.execute(
+            """SELECT m.session_id, s.summary_upto FROM messages m JOIN sessions s ON s.id = m.session_id
+               WHERE m.id = ?""", (message_id,)).fetchone()
+        deleted = conn.execute("DELETE FROM messages WHERE id = ?", (message_id,)).rowcount > 0
+        if deleted and row is not None and message_id <= row["summary_upto"]:
+            # удалили сообщение, которое уже пересказано в сводке, — сводку пересоберём с нуля
+            conn.execute("UPDATE sessions SET chat_summary = '', summary_upto = 0 WHERE id = ?",
+                         (row["session_id"],))
+        return deleted
+
+
+# ───────────────────────── memory ─────────────────────────
+
+def _memory(item: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    return _bools(item, "pinned", "is_active")
+
+
+def list_memory(q: Optional[str] = None, category: Optional[str] = None,
+                active_only: bool = False) -> list[dict[str, Any]]:
+    sql = "SELECT * FROM memory_items WHERE 1 = 1"
+    params: list[Any] = []
+    if q:
+        sql += " AND content LIKE ?"
+        params.append(f"%{q}%")
+    if category:
+        sql += " AND category = ?"
+        params.append(category)
+    if active_only:
+        sql += " AND is_active = 1"
+    sql += " ORDER BY pinned DESC, priority DESC, updated_at DESC"
+    with get_conn() as conn:
+        rows = conn.execute(sql, params).fetchall()
+    return [_memory(r) for r in _rows(rows)]
+
+
+def get_memory(item_id: int) -> Optional[dict[str, Any]]:
+    with get_conn() as conn:
+        return _memory(_row(conn.execute("SELECT * FROM memory_items WHERE id = ?", (item_id,)).fetchone()))
+
+
+def create_memory(category: str, content: str, priority: int = 5, pinned: bool = False,
+                  is_active: bool = True, source_message_id: Optional[int] = None) -> dict[str, Any]:
+    ts = now()
+    with get_conn() as conn:
+        cur = conn.execute(
+            """INSERT INTO memory_items (category, content, priority, pinned, is_active,
+                                         source_message_id, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (category, content.strip(), priority, int(pinned), int(is_active), source_message_id, ts, ts),
+        )
+        new_id = cur.lastrowid
+    return get_memory(new_id)  # type: ignore[return-value]
+
+
+def update_memory(item_id: int, fields: dict[str, Any]) -> Optional[dict[str, Any]]:
+    allowed = {"category", "content", "priority", "pinned", "is_active"}
+    data = {k: v for k, v in fields.items() if k in allowed and v is not None}
+    for k in ("pinned", "is_active"):
+        if k in data:
+            data[k] = int(bool(data[k]))
+    if "content" in data:
+        data["content"] = str(data["content"]).strip()
+    with get_conn() as conn:
+        if not conn.execute("SELECT 1 FROM memory_items WHERE id = ?", (item_id,)).fetchone():
+            return None
+        if data:
+            data["updated_at"] = now()
+            sets = ", ".join(f"{k} = ?" for k in data)
+            conn.execute(f"UPDATE memory_items SET {sets} WHERE id = ?", (*data.values(), item_id))
+    return get_memory(item_id)
+
+
+def delete_memory(item_id: int) -> bool:
+    with get_conn() as conn:
+        return conn.execute("DELETE FROM memory_items WHERE id = ?", (item_id,)).rowcount > 0

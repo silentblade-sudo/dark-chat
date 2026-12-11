@@ -1,0 +1,39 @@
+# Render Blueprint: New → Blueprint → выбрать репозиторий с этим файлом.
+# Секреты (GEMINI_API_KEY, ACCESS_CODE) Render спросит при создании — в репозиторий они не попадают.
+services:
+  - type: web
+    name: dark-chat
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /
+    autoDeploy: true
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.8
+      - key: CLOUD_MODE            # Ollama в облаке нет — только Gemini
+        value: "1"
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: ACCESS_CODE           # код входа в чат; без него страница открыта всем по ссылке
+        sync: false
+      - key: GEMINI_MODELS
+        value: gemini-3.1-flash-lite,gemini-3.6-flash
+      - key: GEMINI_THINKING
+        value: LOW
+      - key: GEMINI_THINKING_ANALYSIS
+        value: MEDIUM
+      - key: TTS_VOICE
+        value: ru-RU-SvetlanaNeural
+      - key: TTS_PITCH
+        value: +6Hz
+      - key: TTS_RATE
+        value: +3%
+    # Диск бесплатного плана стирается при каждом деплое/перезапуске — чаты и долгая память пропадут.
+    # Чтобы они сохранялись, нужен платный план с постоянным диском:
+    # disk:
+    #   name: dark-data
+    #   mountPath: /var/data
+    #   sizeGB: 1
+    # и переменная DB_PATH=/var/data/dark_chat.db

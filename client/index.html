@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DARK чат</title>
+  <!-- PWA: установка на ПК и телефон -->
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <meta name="theme-color" content="#0a0a0c" />
+  <meta name="color-scheme" content="dark" />
+  <meta name="application-name" content="DARK чат" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-title" content="DARK" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon.png" />
+  <link rel="icon" type="image/png" sizes="32x32" href="/icons/favicon-32.png" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png" />
+  <link rel="alternate icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='6' fill='%230a0a0c'/><text x='16' y='23' font-size='20' text-anchor='middle' fill='%23dc2626' font-family='serif' font-weight='bold'>D</text></svg>" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@500;700&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/github-dark.min.css" />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="app">
+    <!-- ═══════════ Боковая панель ═══════════ -->
+    <aside class="sidebar" id="sidebar">
+      <div class="brand">
+        <div class="brand-mark">D</div>
+        <div>
+          <div class="brand-name">DARK <span>чат</span></div>
+          <div class="brand-sub">стратег · память · разбор</div>
+        </div>
+      </div>
+
+      <button class="btn btn-primary btn-block" id="newChatBtn">
+        <span class="ico">＋</span> Новый чат
+      </button>
+
+      <div class="sidebar-search">
+        <input type="text" id="sessionSearch" placeholder="Поиск по чатам…" />
+      </div>
+
+      <div class="session-list" id="sessionList"></div>
+
+      <div class="sidebar-footer">
+        <button class="btn btn-ghost btn-block" id="openMemoryBtn">
+          <span class="ico">⛧</span> Долгая память <span class="pill" id="memoryCount">0</span>
+        </button>
+        <button class="btn btn-ghost btn-block" id="openPresetsBtn">
+          <span class="ico">⚙</span> Пресеты и промпт
+        </button>
+        <div class="status-line" id="statusLine">
+          <span class="dot" id="ollamaDot"></span><span id="ollamaStatus">проверка Ollama…</span>
+        </div>
+      </div>
+    </aside>
+    <div class="sidebar-backdrop" id="sidebarBackdrop"></div>
+
+    <!-- ═══════════ Основная область ═══════════ -->
+    <main class="main">
+      <header class="topbar">
+        <button class="icon-btn mobile-only" id="toggleSidebar" title="Меню">☰</button>
+        <div class="chat-title" id="chatTitle">Новый чат</div>
+
+        <div class="topbar-controls">
+          <label class="control">
+            <span>Модель</span>
+            <select id="modelSelect"></select>
+          </label>
+          <button class="icon-btn" id="refreshModels" title="Обновить список моделей">⟳</button>
+          <label class="control">
+            <span>Режим</span>
+            <select id="presetSelect"></select>
+          </label>
+          <button class="icon-btn" id="editPresetBtn" title="Редактировать системный промпт">✎</button>
+          <label class="toggle" title="Подмешивать долгую память в контекст">
+            <input type="checkbox" id="useMemory" checked />
+            <span class="toggle-track"><span class="toggle-thumb"></span></span>
+            <span class="toggle-label">Память</span>
+          </label>
+          <label class="toggle" title="Автоматически озвучивать новые ответы DARK мрачным голосом">
+            <input type="checkbox" id="autoSpeak" />
+            <span class="toggle-track"><span class="toggle-thumb"></span></span>
+            <span class="toggle-label">Голос</span>
+          </label>
+          <label class="control control-voice" title="Голос озвучки: нейроголоса Microsoft (через сервер) или голос браузера">
+            <span>Диктор</span>
+            <select id="ttsVoice"><option value="browser">Голос браузера</option></select>
+          </label>
+        </div>
+      </header>
+
+      <section class="messages" id="messages"></section>
+
+      <footer class="composer-wrap">
+        <div class="composer">
+          <textarea id="input" rows="1" placeholder="Опиши ситуацию или задай вопрос… (Enter — отправить, Shift+Enter — перенос)"></textarea>
+          <div class="composer-actions">
+            <button class="btn btn-outline" id="openAnalysisBtn" title="Вставить переписку для стратегического разбора">
+              <span class="ico">✉</span> Вставить переписку
+            </button>
+            <div class="spacer"></div>
+            <span class="hint" id="composerHint"></span>
+            <button class="btn btn-primary" id="sendBtn">Отправить <span class="ico">➤</span></button>
+            <button class="btn btn-danger hidden" id="stopBtn">■ Стоп</button>
+          </div>
+        </div>
+      </footer>
+    </main>
+  </div>
+
+  <!-- ═══════════ Модалка: разбор переписки ═══════════ -->
+  <div class="modal hidden" id="analysisModal" role="dialog" aria-modal="true">
+    <div class="modal-card modal-lg">
+      <div class="modal-head">
+        <h2>✉ Переписка для разбора</h2>
+        <button class="icon-btn" data-close>✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="muted">Вставь фрагмент диалога как есть (с именами или «Я:/Он:»). DARK разберёт расклад сил, предложит 2–4 стратегии и готовый ответ.</p>
+        <label class="field">
+          <span>Переписка <b class="req">*</b></span>
+          <textarea id="anConversation" rows="12" placeholder="Я: …&#10;Собеседник: …&#10;Я: …"></textarea>
+        </label>
+        <div class="grid-2">
+          <label class="field">
+            <span>Моя цель</span>
+            <input type="text" id="anGoal" placeholder="Например: добиться повышения ставки на 20%, не испортив отношения" />
+          </label>
+          <label class="field">
+            <span>Кто мы друг другу</span>
+            <input type="text" id="anRelation" placeholder="Например: заказчик / бывший партнёр / руководитель" />
+          </label>
+        </div>
+        <label class="field">
+          <span>Моя позиция / контекст</span>
+          <textarea id="anContext" rows="3" placeholder="Что важно знать: предыстория, мои ограничения, на что я готов и на что нет"></textarea>
+        </label>
+        <label class="check">
+          <input type="checkbox" id="anNewSession" />
+          <span>Открыть разбор в новом чате</span>
+        </label>
+      </div>
+      <div class="modal-foot">
+        <span class="muted small" id="anCounter">0 символов</span>
+        <div class="spacer"></div>
+        <button class="btn btn-ghost" data-close>Отмена</button>
+        <button class="btn btn-primary" id="anSubmit">Разобрать ⚔</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ═══════════ Модалка: долгая память ═══════════ -->
+  <div class="modal hidden" id="memoryModal" role="dialog" aria-modal="true">
+    <div class="modal-card modal-xl">
+      <div class="modal-head">
+        <h2>⛧ Долгая память</h2>
+        <button class="icon-btn" data-close>✕</button>
+      </div>
+      <div class="modal-body memory-layout">
+        <div class="memory-list-col">
+          <div class="memory-filters">
+            <input type="text" id="memSearch" placeholder="Поиск в памяти…" />
+            <select id="memFilter">
+              <option value="">Все категории</option>
+            </select>
+          </div>
+          <div class="memory-list" id="memoryList"></div>
+        </div>
+        <form class="memory-form" id="memoryForm" autocomplete="off">
+          <h3 id="memFormTitle">Новая запись</h3>
+          <label class="field">
+            <span>Категория</span>
+            <select id="memCategory"></select>
+          </label>
+          <label class="field">
+            <span>Содержание <b class="req">*</b></span>
+            <textarea id="memContent" rows="8" placeholder="Например: Моя главная цель на год — выйти на доход 500к/мес через собственный продукт."></textarea>
+          </label>
+          <label class="field">
+            <span>Приоритет: <b id="memPriorityVal">5</b></span>
+            <input type="range" id="memPriority" min="1" max="10" value="5" />
+          </label>
+          <label class="check">
+            <input type="checkbox" id="memPinned" />
+            <span>★ Закрепить — всегда добавлять в контекст</span>
+          </label>
+          <label class="check">
+            <input type="checkbox" id="memActive" checked />
+            <span>Активна (используется моделью)</span>
+          </label>
+          <div class="form-actions">
+            <button type="button" class="btn btn-ghost" id="memCancel">Очистить</button>
+            <button type="submit" class="btn btn-primary" id="memSave">Сохранить</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- ═══════════ Модалка: пресеты ═══════════ -->
+  <div class="modal hidden" id="presetModal" role="dialog" aria-modal="true">
+    <div class="modal-card modal-xl">
+      <div class="modal-head">
+        <h2>⚙ Пресеты и системный промпт</h2>
+        <button class="icon-btn" data-close>✕</button>
+      </div>
+      <div class="modal-body preset-layout">
+        <div class="preset-list-col">
+          <div class="preset-list" id="presetList"></div>
+          <button class="btn btn-outline btn-block" id="presetNew">＋ Новый пресет</button>
+        </div>
+        <form class="preset-form" id="presetForm" autocomplete="off">
+          <label class="field">
+            <span>Название <b class="req">*</b></span>
+            <input type="text" id="prName" maxlength="100" />
+          </label>
+          <label class="field grow">
+            <span>Системный промпт <b class="req">*</b></span>
+            <textarea id="prPrompt" rows="14"></textarea>
+          </label>
+          <div class="grid-2">
+            <label class="field">
+              <span>Temperature: <b id="prTempVal">0.7</b></span>
+              <input type="range" id="prTemp" min="0" max="2" step="0.05" />
+            </label>
+            <label class="field">
+              <span>Top P: <b id="prTopPVal">0.9</b></span>
+              <input type="range" id="prTopP" min="0" max="1" step="0.01" />
+            </label>
+          </div>
+          <label class="check">
+            <input type="checkbox" id="prDefault" />
+            <span>Пресет по умолчанию для новых чатов</span>
+          </label>
+          <p class="muted small">Базовые правила DARK (без морализаторства, в рамках закона, учёт долгой памяти) добавляются к любому пресету автоматически.</p>
+          <div class="form-actions">
+            <button type="button" class="btn btn-danger-ghost" id="presetDelete">Удалить</button>
+            <button type="button" class="btn btn-ghost" id="presetReset">Сбросить к стандартному</button>
+            <div class="spacer"></div>
+            <button type="submit" class="btn btn-primary">Сохранить</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <div class="toasts" id="toasts"></div>
+
+  <script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/dompurify@3.1.6/dist/purify.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
+  <script src="app.js"></script>
+  <script>
+    // PWA: Service Worker кэширует только оболочку интерфейса; /api и SSE всегда идут на сервер
+    if ('serviceWorker' in navigator) {
+      window.addEventListener('load', () => {
+        navigator.serviceWorker.register('/sw.js', { scope: '/' })
+          .catch(err => console.warn('Service Worker не зарегистрирован:', err));
+      });
+    }
+  </script>
+</body>
+</html>

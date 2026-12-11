@@ -1,0 +1,27 @@
+# секреты и локальные настройки
+.env
+.env.*
+!.env.example
+*.key
+key.env
+
+# база, логи и резервные копии (чаты и долгая память — личные данные)
+data/
+data/*.db
+*.db
+*.db-wal
+*.db-shm
+*.log
+
+# окружение Python
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+
+# редакторы и система
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

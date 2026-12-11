@@ -1,0 +1,93 @@
+"""Конфигурация сервера. Все значения читаются из .env (или переменных окружения)."""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(BASE_DIR / ".env")
+
+
+def _bool(name: str, default: bool) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "on", "да"}
+
+
+def _int(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, str(default)))
+    except ValueError:
+        return default
+
+
+def _float(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name, str(default)))
+    except ValueError:
+        return default
+
+
+HOST: str = os.getenv("HOST", "127.0.0.1")
+PORT: int = _int("PORT", 8000)
+RELOAD: bool = _bool("RELOAD", False)
+
+OLLAMA_URL: str = os.getenv("OLLAMA_URL", "http://localhost:11434").rstrip("/")
+DEFAULT_MODEL: str = os.getenv("DEFAULT_MODEL", "qwen2.5:3b")
+NUM_CTX: int = _int("NUM_CTX", 6144)
+REQUEST_TIMEOUT: float = _float("REQUEST_TIMEOUT", 600.0)
+# Сколько ждать первого токена (загрузка модели + чтение длинного контекста на CPU), секунды
+FIRST_TOKEN_TIMEOUT: float = _float("FIRST_TOKEN_TIMEOUT", 300.0)
+# Сколько держать модель в ОЗУ после запроса (не выгружать при паузах)
+KEEP_ALIVE: str = os.getenv("KEEP_ALIVE", "30m")
+# Сколько токенов окна оставлять под ответ модели при обрезке истории
+RESPONSE_RESERVE: int = _int("RESPONSE_RESERVE", 1024)
+
+_db_path = Path(os.getenv("DB_PATH", "data/dark_chat.db"))
+DB_PATH: Path = _db_path if _db_path.is_absolute() else BASE_DIR / _db_path
+
+CORS_ORIGINS: list[str] = [
+    o.strip() for o in os.getenv("CORS_ORIGINS", "*").split(",") if o.strip()
+] or ["*"]
+
+HISTORY_LIMIT: int = _int("HISTORY_LIMIT", 40)  # устарело: история чата теперь целиком + сводка
+# Сводка старых сообщений чата, которые не помещаются в окно NUM_CTX
+SUMMARY_MAX_TOKENS: int = _int("SUMMARY_MAX_TOKENS", 600)
+# После сжатия хвост чата занимает не больше этой доли бюджета — сжатие идёт редко, а не каждый ход
+SUMMARY_KEEP_RATIO: float = _float("SUMMARY_KEEP_RATIO", 0.6)
+MEMORY_LIMIT: int = _int("MEMORY_LIMIT", 30)
+
+# ── Google Gemini (облачный провайдер рядом с Ollama) ──
+GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "").strip()
+# Модели Gemini в селекторе (через запятую). Доступность зависит от ключа: см. README
+GEMINI_MODELS: list[str] = [
+    m.strip() for m in os.getenv(
+        "GEMINI_MODELS", "gemini-3.6-flash,gemini-3.1-flash-lite").split(",") if m.strip()
+]
+# Сколько токенов истории отдавать Gemini целиком (окно у модели ~1М, но держим разумный предел)
+GEMINI_CTX: int = _int("GEMINI_CTX", 48000)
+# Лимит ответа Gemini (вместе с «размышлениями» модели)
+GEMINI_MAX_OUTPUT: int = _int("GEMINI_MAX_OUTPUT", 8192)
+# Сколько ждать первого ответа Gemini, секунды (облаку не нужно столько, сколько CPU)
+GEMINI_TIMEOUT: float = _float("GEMINI_TIMEOUT", 120.0)
+# Глубина «размышлений» Gemini перед ответом: MINIMAL / LOW / MEDIUM / HIGH.
+# По умолчанию модель думает долго (~40 с даже на «привет») — для чата хватает LOW (~1–2 с)
+GEMINI_THINKING: str = os.getenv("GEMINI_THINKING", "LOW").strip().upper()
+# Для полного разбора конфликтной переписки — поглубже
+GEMINI_THINKING_ANALYSIS: str = os.getenv("GEMINI_THINKING_ANALYSIS", "MEDIUM").strip().upper()
+
+# ── Облако (Render / Railway) ──
+# CLOUD_MODE=1: локальной Ollama нет — сервер её не опрашивает, в интерфейсе только модели Gemini
+CLOUD_MODE: bool = _bool("CLOUD_MODE", False)
+# Код доступа: если задан, все /api/... требуют заголовок X-Access-Code. Пусто — вход свободный
+ACCESS_CODE: str = os.getenv("ACCESS_CODE", "").strip()
+
+# ── Нейросетевая озвучка edge-tts (работает и на Linux-сервере, без Windows SAPI) ──
+TTS_VOICE: str = os.getenv("TTS_VOICE", "ru-RU-SvetlanaNeural").strip()
+TTS_PITCH: str = os.getenv("TTS_PITCH", "+6Hz").strip()
+TTS_RATE: str = os.getenv("TTS_RATE", "+3%").strip()
+
+CLIENT_DIR: Path = BASE_DIR / "client"
