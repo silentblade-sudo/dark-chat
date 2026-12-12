@@ -43,6 +43,27 @@
         <input type="text" id="sessionSearch" placeholder="Поиск по чатам…" />
       </div>
 
+      <div class="chat-tools" id="chatTools">
+        <button class="tool-btn" id="exportAllBtn" title="Скачать все чаты одним JSON-файлом">⇩ Все чаты</button>
+        <button class="tool-btn" id="selectChatsBtn" title="Отметить чаты галочками и экспортировать только их">☑ Выбрать</button>
+        <button class="tool-btn" id="importBtn" title="Загрузить чаты из сохранённого JSON-архива">⇧ Импорт</button>
+        <input type="file" id="importInput" accept=".json,application/json" hidden />
+        <label class="tool-check" title="Добавить в экспорт записи «Долгой памяти»">
+          <input type="checkbox" id="exportMemory" /> <span>+ память</span>
+        </label>
+      </div>
+      <div class="select-bar hidden" id="selectBar">
+        <div class="select-bar-row">
+          <span class="select-count" id="selectCount">Выбрано: 0</span>
+          <button class="tool-btn" id="selectAllBtn">Выделить все</button>
+          <button class="tool-btn" id="selectNoneBtn">Снять</button>
+        </div>
+        <div class="select-bar-row">
+          <button class="btn btn-primary btn-sm" id="exportSelectedBtn" disabled>⇩ Экспортировать выбранные</button>
+          <button class="tool-btn" id="selectCancelBtn" title="Выйти из режима выбора">Отмена</button>
+        </div>
+      </div>
+
       <div class="session-list" id="sessionList"></div>
 
       <div class="sidebar-footer">

@@ -67,8 +67,9 @@ GEMINI_MODELS: list[str] = [
     m.strip() for m in os.getenv(
         "GEMINI_MODELS", "gemini-3.6-flash,gemini-3.1-flash-lite").split(",") if m.strip()
 ]
-# Сколько токенов истории отдавать Gemini целиком (окно у модели ~1М, но держим разумный предел)
-GEMINI_CTX: int = _int("GEMINI_CTX", 48000)
+# Сколько токенов истории отдавать Gemini дословно. Окно модели ~1М; 200 000 — почти без обрезки и
+# в пределах бесплатной квоты Google на входящие токены в минуту. Сводка включается только сверх этого.
+GEMINI_CTX: int = _int("GEMINI_CTX", 200000)
 # Лимит ответа Gemini (вместе с «размышлениями» модели)
 GEMINI_MAX_OUTPUT: int = _int("GEMINI_MAX_OUTPUT", 8192)
 # Сколько ждать первого ответа Gemini, секунды (облаку не нужно столько, сколько CPU)
@@ -92,10 +93,19 @@ TTS_VOICE: str = os.getenv("TTS_VOICE", "en-US-AvaMultilingualNeural").strip()
 TTS_PITCH: str = os.getenv("TTS_PITCH", "+22Hz").strip()
 TTS_RATE: str = os.getenv("TTS_RATE", "+4%").strip()
 
+# ── Firebase Realtime Database (облачное хранилище чатов, памяти и пресетов) ──
+# Пусто — данные в локальном SQLite (DB_PATH). Пример: https://dark-chat-default-rtdb.europe-west1.firebasedatabase.app
+FIREBASE_DB_URL: str = os.getenv("FIREBASE_DB_URL", "").strip().rstrip("/")
+# JSON-ключ сервисного аккаунта одной строкой (опционально; иначе GOOGLE_APPLICATION_CREDENTIALS или без токена)
+FIREBASE_SERVICE_ACCOUNT_JSON: str = os.getenv("FIREBASE_SERVICE_ACCOUNT_JSON", "").strip()
+FIREBASE_TIMEOUT: float = _float("FIREBASE_TIMEOUT", 15.0)
+
 # ── Прикреплённые файлы ──
-ATTACH_MAX_FILES: int = int(os.getenv("ATTACH_MAX_FILES", "3"))
-ATTACH_MAX_CHARS: int = int(os.getenv("ATTACH_MAX_CHARS", "100000"))          # один файл, сохраняется в БД
-ATTACH_MAX_TOTAL_CHARS: int = int(os.getenv("ATTACH_MAX_TOTAL_CHARS", "200000"))  # все файлы сообщения
-# доля окна модели, которую файлы одного сообщения могут занять в контексте (остальное — промпт, история, ответ)
-ATTACH_CONTEXT_SHARE: float = float(os.getenv("ATTACH_CONTEXT_SHARE", "0.45"))
+ATTACH_MAX_FILES: int = int(os.getenv("ATTACH_MAX_FILES", "10"))
+ATTACH_MAX_CHARS: int = int(os.getenv("ATTACH_MAX_CHARS", "1000000"))           # один файл, сохраняется в БД
+ATTACH_MAX_TOTAL_CHARS: int = int(os.getenv("ATTACH_MAX_TOTAL_CHARS", "2000000"))  # все файлы сообщения
+# Файлы получают всё окно модели, кроме места под системный промпт и ответ (ATTACH_PROMPT_RESERVE + RESPONSE_RESERVE).
+# Урезаются только если не влезают в окно самой модели — иначе Ollama молча отрезала бы начало промпта.
+ATTACH_CONTEXT_SHARE: float = float(os.getenv("ATTACH_CONTEXT_SHARE", "1.0"))
+ATTACH_PROMPT_RESERVE: int = int(os.getenv("ATTACH_PROMPT_RESERVE", "2600"))
 CLIENT_DIR: Path = BASE_DIR / "client"

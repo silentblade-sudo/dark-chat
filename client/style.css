@@ -523,3 +523,25 @@ input[type="range"] { width: 100%; accent-color: var(--red); }
   .btn-attach .attach-label { display: none; }
   .attach-name { max-width: 140px; }
 }
+
+/* ── экспорт / импорт чатов ── */
+.chat-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin: -4px 0 8px; }
+.tool-btn {
+  border: 1px solid var(--border); background: transparent; color: var(--silver); cursor: pointer;
+  font: 500 12px/1 var(--font); padding: 6px 8px; border-radius: 7px; white-space: nowrap;
+}
+.tool-btn:hover:not(:disabled) { border-color: var(--border-2); background: var(--panel-2); color: var(--text); }
+.tool-btn.active { border-color: var(--red-dim); color: #fff; background: rgba(127, 29, 29, .25); }
+.tool-btn:disabled { opacity: .5; cursor: default; }
+.tool-check { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted); cursor: pointer; margin-left: 2px; }
+.tool-check input { accent-color: var(--red); margin: 0; }
+.select-bar {
+  display: flex; flex-direction: column; gap: 6px; margin: 0 0 8px; padding: 8px;
+  border: 1px solid var(--red-dim); border-radius: 10px; background: rgba(127, 29, 29, .12);
+}
+.select-bar-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.select-count { font-size: 12.5px; color: var(--silver-hi); margin-right: auto; }
+.btn-sm { padding: 7px 10px; font-size: 12.5px; flex: 1; }
+.session-check { accent-color: var(--red); margin: 0 8px 0 0; flex: none; width: 15px; height: 15px; cursor: pointer; }
+.session-list.selecting .session-actions { display: none !important; }
+.session-item.picked { border-color: var(--red-dim); background: rgba(127, 29, 29, .2); color: #fff; }

@@ -115,6 +115,8 @@ cp .env.example .env
 | `CLOUD_MODE`      | `0`                        | `1` — облако без Ollama: в интерфейсе только Gemini |
 | `ACCESS_CODE`     | —                          | код входа; пусто — вход свободный |
 | `TTS_VOICE`       | `en-US-AvaMultilingualNeural` | базовый голос пресета «Ласковый аниме-голос» (`TTS_PITCH=+22Hz`, `TTS_RATE=+4%`) |
+| `FIREBASE_DB_URL` | — | Firebase Realtime Database; пусто — локальный SQLite |
+| `FIREBASE_SERVICE_ACCOUNT_JSON` | — | ключ сервисного аккаунта одной строкой |
 | `SUMMARY_MAX_TOKENS` | `600`                   | размер сводки начала чата, если чат не влезает в окно |
 | `SUMMARY_KEEP_RATIO` | `0.6`                   | доля окна под дословный хвост после сжатия |
 | `MEMORY_LIMIT`    | `30`                       | максимум записей памяти в контексте |
@@ -242,6 +244,18 @@ data: {"type": "error", "message": "...", "user_message_removed": true}
   `en-US-AvaMultilingualNeural` (читает русский), `pitch +22Hz`, `rate +4%`. Работает на любом сервере, включая Linux.
   Перед синтезом из копии ответа убираются заголовок-название, служебные метки и разметка; сообщение в чате не меняется.
   Текст для озвучки уходит на сервис Microsoft.
+
+### Хранение в Firebase и экспорт чатов
+
+- **Firebase Realtime Database.** Если задан `FIREBASE_DB_URL`, чаты, сообщения с вложениями, «Долгая память»
+  и пресеты хранятся в Firebase (узлы `/chats`, `/messages/{chat_id}`, `/message_index`, `/memory`, `/settings`)
+  и переживают перезапуски Render. Доступ — ключ сервисного аккаунта одной строкой в `FIREBASE_SERVICE_ACCOUNT_JSON`
+  (или `GOOGLE_APPLICATION_CREDENTIALS`). Без `FIREBASE_DB_URL` всё лежит в локальном SQLite, как раньше.
+- **Экспорт/импорт.** В боковой панели: «⇩ Все чаты» — один JSON со всеми чатами; «☑ Выбрать» — галочки у чатов
+  и «Экспортировать выбранные»; «+ память» добавляет в файл «Долгую память»; «⇧ Импорт» восстанавливает архив
+  копиями (новые id, существующие чаты не затираются, повторы памяти пропускаются).
+  API: `GET /api/export?include_memory=true`, `POST /api/export {"chat_ids": [...], "include_memory": false}`,
+  `POST /api/import` (тело — сам архив).
 
 ### Установка как приложение (PWA)
 

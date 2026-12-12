@@ -653,8 +653,10 @@ function renderSessions() {
   for (const s of list) {
     const g = dayGroup(s.updated_at);
     if (g !== lastGroup) { html += `<div class="session-group">${escapeHtml(g)}</div>`; lastGroup = g; }
+    const picked = state.selectMode && state.selected.has(s.id);
     html += `
-      <div class="session-item ${s.id === state.currentId ? 'active' : ''}" data-id="${s.id}" title="${escapeHtml(s.title)}">
+      <div class="session-item ${s.id === state.currentId ? 'active' : ''}${picked ? ' picked' : ''}" data-id="${s.id}" title="${escapeHtml(s.title)}">
+        ${state.selectMode ? `<input type="checkbox" class="session-check" ${picked ? 'checked' : ''} aria-label="Выбрать чат «${escapeHtml(s.title)}»" />` : ''}
         <span class="session-title">${escapeHtml(s.title)}</span>
         <span class="session-actions">
           <button class="ren" data-act="rename" title="Переименовать">✎</button>
@@ -663,12 +665,18 @@ function renderSessions() {
       </div>`;
   }
   el.sessionList.innerHTML = html;
+  if (state.selectMode) updateSelectBar();
 }
 
 el.sessionList.addEventListener('click', async e => {
   const item = e.target.closest('.session-item');
   if (!item) return;
   const id = item.dataset.id;
+  if (state.selectMode) { // в режиме выбора клик по чату ставит/снимает галочку
+    if (state.selected.has(id)) state.selected.delete(id); else state.selected.add(id);
+    renderSessions();
+    return;
+  }
   const act = e.target.closest('button')?.dataset.act;
   if (act === 'rename') {
     const s = state.sessions.find(x => x.id === id);
@@ -1135,9 +1143,9 @@ el.input.addEventListener('input', autosize);
 /* ─────────────────────── прикреплённые файлы ─────────────────────── */
 
 const ATTACH = {
-  maxFiles: 3,
-  maxBytes: 2 * 1024 * 1024,   // читать больше в браузере нет смысла: сервер всё равно урежет
-  maxChars: 100000,            // столько сервер сохраняет из одного файла
+  maxFiles: 10,
+  maxBytes: 8 * 1024 * 1024,   // защита вкладки от гигантских файлов; сервер хранит до 1 млн символов
+  maxChars: 1000000,           // столько сервер сохраняет из одного файла
   exts: ['json', 'txt', 'md', 'markdown', 'csv', 'tsv', 'log', 'xml', 'yaml', 'yml', 'ini', 'toml',
          'html', 'htm', 'sql', 'py', 'js', 'ts'],
 };
@@ -1279,6 +1287,118 @@ function renderMessageFiles(node, files) {
   });
   $('.msg-body', node).insertBefore(box, $('.msg-content-wrap', node));
 }
+
+/* ─────────────────────── экспорт и импорт чатов (JSON) ─────────────────────── */
+
+state.selectMode = false;
+state.selected = new Set();
+const exportMemoryBox = $('#exportMemory');
+exportMemoryBox.checked = localStorage.getItem('dark.exportMemory') === '1';
+exportMemoryBox.addEventListener('change', () =>
+  localStorage.setItem('dark.exportMemory', exportMemoryBox.checked ? '1' : '0'));
+
+/** Скачивает ответ сервера как файл (имя — из Content-Disposition). */
+async function downloadExport(init) {
+  const res = await fetch(API + '/api/export' + (init.query || ''), {
+    method: init.method || 'GET',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: init.body ? JSON.stringify(init.body) : undefined,
+  });
+  if (res.status === 401) { await requireAccess(true); return downloadExport(init); }
+  if (!res.ok) {
+    let msg = `HTTP ${res.status}`;
+    try { msg = (await res.json()).detail || msg; } catch { /* пусто */ }
+    throw new Error(msg);
+  }
+  const blob = await res.blob();
+  const cd = res.headers.get('Content-Disposition') || '';
+  const name = (cd.match(/filename="?([^"]+)"?/) || [])[1] || `dark-chat-${new Date().toISOString().slice(0, 10)}.json`;
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+  return name;
+}
+
+$('#exportAllBtn').addEventListener('click', async e => {
+  if (!state.sessions.length) { toast('Пока нет чатов для экспорта'); return; }
+  const btn = e.currentTarget;
+  btn.disabled = true;
+  try {
+    const name = await downloadExport({ query: `?include_memory=${exportMemoryBox.checked}` });
+    toast(`Сохранено: ${name}`, 'ok');
+  } catch (err) { toast(`Экспорт: ${err.message}`, 'error'); }
+  btn.disabled = false;
+});
+
+function setSelectMode(on) {
+  state.selectMode = on;
+  if (!on) state.selected.clear();
+  $('#selectBar').classList.toggle('hidden', !on);
+  $('#selectChatsBtn').classList.toggle('active', on);
+  el.sessionList.classList.toggle('selecting', on);
+  renderSessions();
+}
+
+function updateSelectBar() {
+  const n = state.selected.size;
+  $('#selectCount').textContent = `Выбрано: ${n}`;
+  $('#exportSelectedBtn').disabled = n === 0;
+}
+
+$('#selectChatsBtn').addEventListener('click', () => setSelectMode(!state.selectMode));
+$('#selectCancelBtn').addEventListener('click', () => setSelectMode(false));
+$('#selectAllBtn').addEventListener('click', () => {
+  const q = el.sessionSearch.value.trim().toLowerCase();
+  state.sessions.filter(s => !q || s.title.toLowerCase().includes(q)).forEach(s => state.selected.add(s.id));
+  renderSessions();
+});
+$('#selectNoneBtn').addEventListener('click', () => { state.selected.clear(); renderSessions(); });
+$('#exportSelectedBtn').addEventListener('click', async e => {
+  const ids = [...state.selected].filter(id => state.sessions.some(s => s.id === id));
+  if (!ids.length) return;
+  const btn = e.currentTarget;
+  btn.disabled = true;
+  try {
+    const name = await downloadExport({ method: 'POST', body: { chat_ids: ids, include_memory: exportMemoryBox.checked } });
+    toast(`Экспортировано чатов: ${ids.length} → ${name}`, 'ok');
+    setSelectMode(false);
+  } catch (err) { toast(`Экспорт: ${err.message}`, 'error'); btn.disabled = false; }
+});
+
+$('#importBtn').addEventListener('click', () => $('#importInput').click());
+$('#importInput').addEventListener('change', async e => {
+  const file = e.target.files[0];
+  e.target.value = '';
+  if (!file) return;
+  let data;
+  try {
+    data = JSON.parse(await file.text());
+  } catch (err) {
+    darkAlert('Файл не читается', `«${file.name}» — не корректный JSON: ${err.message}`, { icon: '⚠' });
+    return;
+  }
+  const chats = Array.isArray(data?.chats) ? data.chats : [];
+  const memory = Array.isArray(data?.memory) ? data.memory : [];
+  if (!chats.length && !memory.length) {
+    darkAlert('Нечего импортировать', 'В файле нет чатов DARK чата. Нужен архив, сохранённый кнопкой «⇩ Все чаты» или «Экспортировать выбранные».', { icon: '⚠' });
+    return;
+  }
+  const msgCount = chats.reduce((n, c) => n + (Array.isArray(c.messages) ? c.messages.length : 0), 0);
+  const yes = await darkConfirm('Импорт чатов',
+    `Из «${file.name}» будет добавлено чатов: ${chats.length} (сообщений: ${msgCount})` +
+    (memory.length ? `, записей памяти: ${memory.length} (повторы пропускаются)` : '') +
+    '. Существующие чаты не изменятся — импорт создаёт копии.', { okText: 'Импортировать' });
+  if (!yes) return;
+  try {
+    const r = await api('/api/import', { method: 'POST', body: { format: data.format, version: data.version, chats, memory } });
+    await loadSessions();
+    refreshMemoryCount().catch(() => {});
+    toast(`Импортировано чатов: ${r.imported_chats}, сообщений: ${r.imported_messages}` +
+      (memory.length ? `, памяти: ${r.imported_memory}` : ''), 'ok');
+  } catch (err) { toast(`Импорт: ${err.message}`, 'error'); }
+});
 
 /* ─────────────────────── модалки (общее) ─────────────────────── */
 

@@ -5,3 +5,5 @@ python-dotenv>=1.0
 pydantic>=2.6
 google-genai>=3.0
 edge-tts>=7.0
+google-auth>=2.20
+requests>=2.31

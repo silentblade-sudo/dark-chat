@@ -484,3 +484,51 @@ def update_memory(item_id: int, fields: dict[str, Any]) -> Optional[dict[str, An
 def delete_memory(item_id: int) -> bool:
     with get_conn() as conn:
         return conn.execute("DELETE FROM memory_items WHERE id = ?", (item_id,)).rowcount > 0
+
+
+# ───────────────────────── импорт чата из экспорта ─────────────────────────
+
+def import_chat(chat: dict[str, Any], messages: list[dict[str, Any]]) -> dict[str, Any]:
+    """Восстанавливает чат из экспорта под новым id (существующие чаты не трогает).
+    Время сообщений сохраняется; сводка начала чата переносится с пересчётом id."""
+    sid = uuid.uuid4().hex
+    ts = now()
+    id_map: dict[int, int] = {}
+    with get_conn() as conn:
+        preset_id = chat.get("preset_id")
+        if preset_id is not None and not conn.execute("SELECT 1 FROM presets WHERE id = ?", (preset_id,)).fetchone():
+            preset_id = None
+        conn.execute(
+            """INSERT INTO sessions (id, title, model, preset_id, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (sid, str(chat.get("title") or DEFAULT_TITLE).strip()[:200] or DEFAULT_TITLE, chat.get("model"),
+             preset_id, chat.get("created_at") or ts, chat.get("updated_at") or ts),
+        )
+        for m in messages:
+            att = m.get("attachments")
+            cur = conn.execute(
+                """INSERT INTO messages (session_id, role, content, kind, model, attachments, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (sid, m["role"], m.get("content") or "", m.get("kind") or "chat", m.get("model"),
+                 json.dumps(att, ensure_ascii=False) if att else "", m.get("created_at") or ts),
+            )
+            if isinstance(m.get("id"), int):
+                id_map[m["id"]] = int(cur.lastrowid)
+        upto_old = int(chat.get("summary_upto") or 0)
+        upto = max((new for old, new in id_map.items() if old <= upto_old), default=0) if upto_old else 0
+        if upto:
+            conn.execute("UPDATE sessions SET chat_summary = ?, summary_upto = ? WHERE id = ?",
+                         (chat.get("chat_summary") or "", upto, sid))
+    return get_session(sid)  # type: ignore[return-value]
+
+
+# ───────────────────────── выбор хранилища ─────────────────────────
+# FIREBASE_DB_URL задан → все функции выше подменяются версиями для Firebase Realtime Database
+# (те же сигнатуры и форматы). Не задан → остаётся локальный SQLite, как раньше.
+STORAGE = "sqlite"
+if config.FIREBASE_DB_URL:
+    from . import firebase_db as _firebase
+
+    for _name in _firebase.PUBLIC:
+        globals()[_name] = getattr(_firebase, _name)
+    STORAGE = "firebase"

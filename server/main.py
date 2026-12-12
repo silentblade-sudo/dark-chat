@@ -9,6 +9,7 @@ import logging
 import mimetypes
 import re
 import time
+from datetime import datetime
 from collections import OrderedDict
 import sqlite3
 from contextlib import asynccontextmanager
@@ -168,7 +169,7 @@ class MemoryUpdate(BaseModel):
 
 class ChatRequest(BaseModel):
     session_id: Optional[str] = None
-    message: str = Field("", max_length=200_000)
+    message: str = Field("", max_length=5_000_000)
     attachments: list[Attachment] = Field(default_factory=list, max_length=10)
     model: Optional[str] = None
     preset_id: Optional[int] = None
@@ -179,9 +180,9 @@ class ChatRequest(BaseModel):
 
 class AnalyzeRequest(BaseModel):
     session_id: Optional[str] = None
-    conversation: str = Field(min_length=1, max_length=200_000)
-    goal: str = Field("", max_length=4000)
-    context: str = Field("", max_length=8000)
+    conversation: str = Field(min_length=1, max_length=5_000_000)
+    goal: str = Field("", max_length=100_000)
+    context: str = Field("", max_length=200_000)
     model: Optional[str] = None
     preset_id: Optional[int] = None
     use_memory: bool = True
@@ -616,7 +617,8 @@ def _clip_tokens(text: str, max_tokens: int) -> str:
 def _attach_budget(model: Optional[str]) -> int:
     """Сколько токенов файлы одного сообщения могут занять в контексте этой модели."""
     window = llm.context_window(model or llm.default_model())
-    return max(300, int((window - config.RESPONSE_RESERVE) * config.ATTACH_CONTEXT_SHARE))
+    room = window - config.RESPONSE_RESERVE - config.ATTACH_PROMPT_RESERVE
+    return max(300, int(room * config.ATTACH_CONTEXT_SHARE))
 
 
 def _for_model(msg: dict[str, Any], model: Optional[str]) -> dict[str, Any]:
@@ -978,6 +980,109 @@ async def analyze_stream(body: AnalyzeRequest) -> StreamingResponse:
         to_classify += f"\n\n(Цель человека: {body.goal.strip() or 'не указана'}. Контекст: {body.context.strip() or 'нет'})"
     return _stream_reply(session, preset, model, content, kind="analysis", use_memory=body.use_memory,
                          title_hint=hint, classify_text=to_classify)
+
+
+# ───────────────────────── экспорт и импорт чатов (JSON) ─────────────────────────
+
+EXPORT_FORMAT = "dark-chat-export"
+MESSAGE_EXPORT_KEYS = ("id", "role", "content", "kind", "model", "attachments", "created_at")
+
+
+class ExportRequest(BaseModel):
+    chat_ids: Optional[list[str]] = Field(None, max_length=10_000)  # None — все чаты
+    include_memory: bool = False
+
+
+class ImportRequest(BaseModel):
+    format: Optional[str] = None
+    version: Optional[int] = None
+    chats: list[dict[str, Any]] = Field(default_factory=list)
+    memory: list[dict[str, Any]] = Field(default_factory=list)
+
+
+def _export_payload(chat_ids: Optional[list[str]], include_memory: bool) -> dict[str, Any]:
+    sessions = db.list_sessions()
+    if chat_ids is not None:
+        wanted = set(chat_ids)
+        sessions = [s for s in sessions if s["id"] in wanted]
+        if not sessions:
+            raise HTTPException(404, "Выбранные чаты не найдены")
+    presets = {p["id"]: p["name"] for p in db.list_presets()}
+    chats = []
+    for s in sessions:
+        chats.append({
+            "id": s["id"], "title": s["title"], "model": s["model"], "preset_id": s["preset_id"],
+            "preset_name": presets.get(s["preset_id"]), "chat_summary": s.get("chat_summary") or "",
+            "summary_upto": s.get("summary_upto") or 0, "created_at": s["created_at"], "updated_at": s["updated_at"],
+            "messages": [{k: m.get(k) for k in MESSAGE_EXPORT_KEYS} for m in db.get_messages(s["id"])],
+        })
+    payload: dict[str, Any] = {"format": EXPORT_FORMAT, "version": 1, "exported_at": db.now(),
+                               "app": "DARK чат", "chats": chats}
+    if include_memory:
+        payload["memory"] = db.list_memory()
+    return payload
+
+
+def _export_response(payload: dict[str, Any], selected: bool) -> Response:
+    stamp = datetime.now().strftime("%Y-%m-%d_%H-%M")
+    name = f"dark-chat-{'selected' if selected else 'all'}-{stamp}.json"
+    return Response(json.dumps(payload, ensure_ascii=False, indent=2), media_type="application/json; charset=utf-8",
+                    headers={"Content-Disposition": f'attachment; filename="{name}"', "Cache-Control": "no-store"})
+
+
+@app.get("/api/export")
+async def export_all(include_memory: bool = False) -> Response:
+    """Все чаты с сообщениями и вложениями (и, по желанию, «Долгая память») одним JSON-файлом."""
+    return _export_response(_export_payload(None, include_memory), selected=False)
+
+
+@app.post("/api/export")
+async def export_selected(body: ExportRequest) -> Response:
+    """Только выбранные чаты: {"chat_ids": [...], "include_memory": false}. Без chat_ids — все."""
+    return _export_response(_export_payload(body.chat_ids, body.include_memory), selected=body.chat_ids is not None)
+
+
+@app.post("/api/import")
+async def import_chats(body: ImportRequest) -> dict[str, Any]:
+    """Восстанавливает чаты из экспорта. Каждый чат создаётся заново с новым id — существующие не затираются.
+    Записи памяти добавляются, только если такой же записи ещё нет."""
+    if body.format not in (None, EXPORT_FORMAT) or (not body.chats and not body.memory):
+        raise HTTPException(422, "Это не архив DARK чата: нет чатов для импорта")
+    presets = {p["name"]: p["id"] for p in db.list_presets()}
+    preset_ids = set(presets.values())
+    roles = {"user", "assistant", "system"}
+    imported, messages_total = [], 0
+    for c in body.chats:
+        msgs = c.get("messages") if isinstance(c.get("messages"), list) else []
+        msgs = [m for m in msgs if isinstance(m, dict) and m.get("role") in roles and isinstance(m.get("content", ""), str)]
+        for m in msgs:
+            if not isinstance(m.get("attachments"), list):
+                m["attachments"] = []
+        # пресет ищем по имени (id в другой базе могут отличаться)
+        pid = presets.get(c.get("preset_name")) or (c.get("preset_id") if c.get("preset_id") in preset_ids else None)
+        chat = {**c, "preset_id": pid}
+        new = db.import_chat(chat, msgs)
+        imported.append({"id": new["id"], "title": new["title"]})
+        messages_total += len(msgs)
+    added_memory = skipped_memory = 0
+    if body.memory:
+        existing = {(m["category"], m["content"].strip()) for m in db.list_memory()}
+        for m in body.memory:
+            content = str(m.get("content") or "").strip() if isinstance(m, dict) else ""
+            category = m.get("category") if isinstance(m, dict) and m.get("category") in CATEGORY_LABELS else "fact"
+            if not content or (category, content) in existing:
+                skipped_memory += 1
+                continue
+            try:
+                priority = max(1, min(10, int(m.get("priority") or 5)))
+            except (TypeError, ValueError):
+                priority = 5
+            db.create_memory(category, content, priority=priority,
+                             pinned=bool(m.get("pinned")), is_active=m.get("is_active", True) is not False)
+            existing.add((category, content))
+            added_memory += 1
+    return {"chats": imported, "imported_chats": len(imported), "imported_messages": messages_total,
+            "imported_memory": added_memory, "skipped_memory": skipped_memory}
 
 
 # ───────────────────────── веб-клиент и PWA ─────────────────────────
