@@ -21,7 +21,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import attachments as att_mod, auth, config, db, llm
+from . import activity, attachments as att_mod, auth, config, db, llm
 from .attachments import Attachment, AttachmentError
 from .memory import CATEGORY_LABELS, format_memory_block, select_memory
 from .speech import clean_for_speech
@@ -447,6 +447,36 @@ async def admin_codes_delete(code: str) -> dict[str, bool]:
     return {"ok": True}
 
 
+# ───────────────────────── журнал и отчёты (только Командир) ─────────────────────────
+
+class MarkReviewedIn(BaseModel):
+    ids: Optional[list[int]] = Field(None, max_length=5000)  # None — все непрочитанные
+    incidents_only: bool = False
+
+
+@app.get("/api/admin/activity")
+async def admin_activity(incidents_only: bool = False, user_id: Optional[str] = None,
+                         unreviewed_only: bool = False,
+                         limit: int = Query(100, ge=1, le=1000)) -> list[dict[str, Any]]:
+    _require_owner()
+    items = db.list_activity(incidents_only=incidents_only, user_id=user_id or None,
+                             unreviewed_only=unreviewed_only, limit=limit)
+    titles = {s["id"]: s["title"] for s in db.list_sessions()}
+    return [{**i, "chat_title": titles.get(i["chat_id"]), "chat_exists": i["chat_id"] in titles} for i in items]
+
+
+@app.post("/api/admin/activity/mark-reviewed")
+async def admin_activity_reviewed(body: MarkReviewedIn) -> dict[str, int]:
+    _require_owner()
+    return {"marked": db.mark_activity_reviewed(body.ids, body.incidents_only)}
+
+
+@app.get("/api/admin/activity/summary")
+async def admin_activity_summary(days: int = Query(7, ge=1, le=365)) -> dict[str, Any]:
+    _require_owner()
+    return activity.summary(days=days)
+
+
 # ───────────────────────── сессии ─────────────────────────
 
 @app.get("/api/sessions")
@@ -671,6 +701,11 @@ def _build_system(preset: dict[str, Any], query_texts: list[str], use_memory: bo
         block = format_memory_block(items, "owner" if owner else "guest")
         if block:
             parts.append(block)
+    if owner and auth.current_user() is user and config.ACCESS_CODE:
+        # Командиру — свежая разведсводка: кто заходил и какие были выпады
+        intel = activity.intel_block(big_context=llm.context_window(model or "") >= 32000)
+        if intel:
+            parts.append(intel)
     if extra:
         parts.append(extra.strip())
     if model and llm.is_gemini(model):
@@ -888,6 +923,7 @@ def _stream_reply(session: dict[str, Any], preset: dict[str, Any], model: str, u
     ожидание Ollama) идёт внутри стрима: клиент сразу получает события и не висит молча.
     Любая ошибка превращается в SSE-событие error, после которого стрим закрывается."""
     session_id = session["id"]
+    speaker = auth.current_user()  # кто пишет: для журнала друзей и гостей
     user_msg_id = db.add_message(session_id, "user", user_content, kind=kind, attachments=attachments)
 
     title = session["title"]
@@ -937,6 +973,7 @@ def _stream_reply(session: dict[str, Any], preset: dict[str, Any], model: str, u
         pump_task: Optional[asyncio.Task] = None
         error: Optional[str] = None
         stats: dict[str, Any] = {}
+        markers = activity.MarkerFilter()  # [INCIDENT: …] вырезается из потока, собеседник его не видит
         try:
             try:
                 yield _sse({
@@ -1013,8 +1050,10 @@ def _stream_reply(session: dict[str, Any], preset: dict[str, Any], model: str, u
                         yield ": ping\n\n"
                         continue
                     if kind_ == "token":
-                        parts.append(value)
-                        yield _sse({"type": "token", "content": value})
+                        clean = markers.feed(value)
+                        if clean:
+                            parts.append(clean)
+                            yield _sse({"type": "token", "content": clean})
                     elif kind_ == "switch":
                         # Gemini: лимит/перегрузка — сервер сам перешёл на следующую модель из списка
                         used_model = value["to"]
@@ -1033,10 +1072,15 @@ def _stream_reply(session: dict[str, Any], preset: dict[str, Any], model: str, u
                 log.exception("Сбой при подготовке ответа")
                 error = f"Внутренняя ошибка сервера: {e}"
 
+            tail = markers.flush()
+            if tail:
+                parts.append(tail)
+                yield _sse({"type": "token", "content": tail})
             # итог: сохраняем ответ и обязательно закрываем стрим событием error или done
-            text = "".join(parts).strip()
+            text = activity.strip_markers("".join(parts)).strip()
             if text:
                 assistant_id = db.add_message(session_id, "assistant", text, kind=kind, model=used_model)
+                activity.record(speaker, session_id, user_content, text, markers.reasons, kind)
             if error and not text:
                 # ответа нет — убираем сообщение пользователя, чтобы его можно было отправить повторно
                 db.delete_message(user_msg_id)
@@ -1050,10 +1094,11 @@ def _stream_reply(session: dict[str, Any], preset: dict[str, Any], model: str, u
                 pump_task.cancel()  # клиент ушёл — Ollama больше не нужна
             # клиент оборвал соединение (кнопка «Стоп») — сохраняем то, что успели сгенерировать
             if assistant_id is None:
-                partial = "".join(parts).strip()
+                partial = activity.strip_markers("".join(parts)).strip()
                 if partial and not error:
                     db.add_message(session_id, "assistant", partial + "\n\n_[ответ прерван]_",
                                    kind=kind, model=used_model)
+                    activity.record(speaker, session_id, user_content, partial, markers.reasons, kind)
 
     return StreamingResponse(
         generate(),

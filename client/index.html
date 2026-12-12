@@ -78,6 +78,10 @@
           </div>
           <button class="tool-btn profile-logout" id="logoutBtn" title="Выйти и войти под другим кодом">⎋ Выйти</button>
         </div>
+        <button class="btn btn-ghost btn-block owner-only hidden" id="openJournalBtn">
+          <span class="ico">📜</span> Журнал и отчёты
+          <span class="journal-badge hidden" id="journalBadge" title="Непроверенные инциденты">0</span>
+        </button>
         <button class="btn btn-ghost btn-block owner-only hidden" id="openAccessBtn">
           <span class="ico">🔑</span> Доступ и коды
         </button>
@@ -271,6 +275,27 @@
         </form>
         <div class="code-list" id="codeList"></div>
       </div>
+    </div>
+  </div>
+
+  <!-- ═══════════ Модалка: журнал и отчёты (только Командир) ═══════════ -->
+  <div class="modal hidden" id="journalModal" role="dialog" aria-modal="true" aria-labelledby="journalTitle">
+    <div class="modal-card modal-xl journal-card">
+      <div class="modal-head">
+        <h2 id="journalTitle">📜 Журнал и отчёты</h2>
+        <button class="icon-btn" data-close>✕</button>
+      </div>
+      <div class="journal-bar">
+        <div class="journal-tabs" role="tablist">
+          <button class="journal-tab active" data-tab="incidents" role="tab">Инциденты <b id="jIncCount"></b></button>
+          <button class="journal-tab" data-tab="activity" role="tab">Активность <b id="jActCount"></b></button>
+        </div>
+        <label class="tool-check"><input type="checkbox" id="jUnreviewed" checked /> <span>только новые</span></label>
+        <select id="jUser" aria-label="Собеседник"><option value="">Все собеседники</option></select>
+        <button class="btn btn-ghost btn-sm" id="jMarkAll">✓ Отметить всё проверенным</button>
+      </div>
+      <div class="journal-summary" id="jSummary"></div>
+      <div class="modal-body journal-list" id="journalList"></div>
     </div>
   </div>
 

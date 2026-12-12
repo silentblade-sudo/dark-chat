@@ -41,6 +41,10 @@ MESSAGE_FIELDS = {"id": None, "session_id": None, "role": None, "content": "", "
 MEMORY_FIELDS = {"id": None, "category": "fact", "content": "", "priority": 5, "pinned": False,
                  "is_active": True, "source_message_id": None, "scope": "owner_only",  # старые записи — личные
                  "created_at": None, "updated_at": None}
+ACTIVITY_FIELDS = {"id": None, "timestamp": None, "user_id": None, "user_name": "", "role": "guest",
+                   "chat_id": None, "user_message": "", "assistant_reply": "", "is_incident": False,
+                   "incident_reason": "", "incident_source": "", "reviewed_by_owner": False}
+ACTIVITY_WINDOW = 3000  # из облака читаем не больше стольких последних записей журнала
 CODE_FIELDS = {"code": None, "user_id": None, "user_name": "", "role": "guest", "created_at": None}
 PRESET_FIELDS = {"id": None, "slug": None, "name": "", "system_prompt": "", "temperature": 0.7, "top_p": 0.9,
                  "is_default": False, "is_builtin": False, "created_at": None, "updated_at": None}
@@ -614,6 +618,53 @@ def delete_access_code(code: str) -> bool:
     return True
 
 
+# ───────────────────────── журнал активности (/activity_logs/a{id}) ─────────────────────────
+
+def _akey(i: int) -> str:
+    return f"a{int(i):010d}"
+
+
+def _recent_activity() -> list[dict[str, Any]]:
+    raw = _dict(_fb().get("activity_logs", orderBy='"$key"', limitToLast=str(ACTIVITY_WINDOW)))
+    items = [_fill(v, ACTIVITY_FIELDS) for v in raw.values()]
+    return sorted([i for i in items if i and i["id"] is not None], key=lambda i: int(i["id"]), reverse=True)
+
+
+def add_activity(entry: dict[str, Any]) -> dict[str, Any]:
+    fb = _fb()
+    item = {**ACTIVITY_FIELDS, **{k: v for k, v in entry.items() if k in ACTIVITY_FIELDS},
+            "id": fb.next_id("activity"), "timestamp": entry.get("timestamp") or now(),
+            "is_incident": bool(entry.get("is_incident")), "reviewed_by_owner": False}
+    fb.put(f"activity_logs/{_akey(item['id'])}", item)
+    return item
+
+
+def list_activity(incidents_only: bool = False, user_id: Optional[str] = None, unreviewed_only: bool = False,
+                  since: Optional[str] = None, limit: int = 100) -> list[dict[str, Any]]:
+    out = []
+    for i in _recent_activity():
+        if (incidents_only and not i["is_incident"]) or (user_id and i["user_id"] != user_id) \
+                or (unreviewed_only and i["reviewed_by_owner"]) or (since and (i["timestamp"] or "") < since):
+            continue
+        out.append(i)
+        if len(out) >= max(1, int(limit)):
+            break
+    return out
+
+
+def mark_activity_reviewed(ids: Optional[list[int]] = None, incidents_only: bool = False) -> int:
+    wanted = None if ids is None else {int(i) for i in ids}
+    patch = {}
+    for i in _recent_activity():
+        if i["reviewed_by_owner"] or (incidents_only and not i["is_incident"]):
+            continue
+        if wanted is None or int(i["id"]) in wanted:
+            patch[f"{_akey(i['id'])}/reviewed_by_owner"] = True
+    if patch:
+        _fb().patch("activity_logs", patch)  # одна многопутевая запись
+    return len(patch)
+
+
 # функции, которыми db.py подменяет SQLite-версии при заданном FIREBASE_DB_URL
 PUBLIC = [
     "init_db", "list_presets", "get_preset", "get_default_preset", "create_preset", "update_preset",
@@ -622,4 +673,5 @@ PUBLIC = [
     "get_first_user_message", "set_session_summary", "get_message", "delete_message", "import_chat",
     "list_memory", "get_memory", "create_memory", "update_memory", "delete_memory",
     "list_access_codes", "get_access_code", "create_access_code", "delete_access_code",
+    "add_activity", "list_activity", "mark_activity_reviewed",
 ]

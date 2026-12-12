@@ -65,6 +65,23 @@ CREATE TABLE IF NOT EXISTS memory_items (
 );
 CREATE INDEX IF NOT EXISTS idx_memory_active ON memory_items(is_active, pinned, priority);
 
+CREATE TABLE IF NOT EXISTS activity_logs (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp         TEXT NOT NULL,
+    user_id           TEXT NOT NULL,
+    user_name         TEXT NOT NULL DEFAULT '',
+    role              TEXT NOT NULL,
+    chat_id           TEXT,
+    user_message      TEXT NOT NULL DEFAULT '',
+    assistant_reply   TEXT NOT NULL DEFAULT '',
+    is_incident       INTEGER NOT NULL DEFAULT 0,
+    incident_reason   TEXT NOT NULL DEFAULT '',
+    incident_source   TEXT NOT NULL DEFAULT '',
+    reviewed_by_owner INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_activity_time ON activity_logs(timestamp);
+CREATE INDEX IF NOT EXISTS idx_activity_review ON activity_logs(reviewed_by_owner, is_incident);
+
 CREATE TABLE IF NOT EXISTS access_codes (
     code       TEXT PRIMARY KEY,
     user_id    TEXT NOT NULL,
@@ -578,6 +595,64 @@ def create_access_code(code: str, user_id: str, user_name: str, role: str) -> di
 def delete_access_code(code: str) -> bool:
     with get_conn() as conn:
         return conn.execute("DELETE FROM access_codes WHERE code = ?", (code,)).rowcount > 0
+
+
+# ───────────────────────── журнал активности друзей и гостей ─────────────────────────
+
+def _activity(row: Optional[sqlite3.Row]) -> Optional[dict[str, Any]]:
+    item = _row(row)
+    if item is not None:
+        item["is_incident"] = bool(item["is_incident"])
+        item["reviewed_by_owner"] = bool(item["reviewed_by_owner"])
+    return item
+
+
+def add_activity(entry: dict[str, Any]) -> dict[str, Any]:
+    with get_conn() as conn:
+        cur = conn.execute(
+            """INSERT INTO activity_logs (timestamp, user_id, user_name, role, chat_id, user_message,
+                   assistant_reply, is_incident, incident_reason, incident_source, reviewed_by_owner)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)""",
+            (entry.get("timestamp") or now(), entry["user_id"], entry.get("user_name") or "", entry["role"],
+             entry.get("chat_id"), entry.get("user_message") or "", entry.get("assistant_reply") or "",
+             int(bool(entry.get("is_incident"))), entry.get("incident_reason") or "",
+             entry.get("incident_source") or ""),
+        )
+        return _activity(conn.execute("SELECT * FROM activity_logs WHERE id = ?", (cur.lastrowid,)).fetchone())  # type: ignore[return-value]
+
+
+def list_activity(incidents_only: bool = False, user_id: Optional[str] = None, unreviewed_only: bool = False,
+                  since: Optional[str] = None, limit: int = 100) -> list[dict[str, Any]]:
+    """Свежие записи первыми."""
+    sql, args = "SELECT * FROM activity_logs WHERE 1=1", []
+    if incidents_only:
+        sql += " AND is_incident = 1"
+    if user_id:
+        sql += " AND user_id = ?"
+        args.append(user_id)
+    if unreviewed_only:
+        sql += " AND reviewed_by_owner = 0"
+    if since:
+        sql += " AND timestamp >= ?"
+        args.append(since)
+    sql += " ORDER BY id DESC LIMIT ?"
+    args.append(max(1, int(limit)))
+    with get_conn() as conn:
+        return [_activity(r) for r in conn.execute(sql, args).fetchall()]  # type: ignore[misc]
+
+
+def mark_activity_reviewed(ids: Optional[list[int]] = None, incidents_only: bool = False) -> int:
+    """ids=None — отметить все непрочитанные (или только инциденты). Возвращает число отмеченных."""
+    sql, args = "UPDATE activity_logs SET reviewed_by_owner = 1 WHERE reviewed_by_owner = 0", []
+    if ids is not None:
+        if not ids:
+            return 0
+        sql += f" AND id IN ({','.join('?' * len(ids))})"
+        args += [int(i) for i in ids]
+    if incidents_only:
+        sql += " AND is_incident = 1"
+    with get_conn() as conn:
+        return conn.execute(sql, args).rowcount
 
 
 # ───────────────────────── выбор хранилища ─────────────────────────

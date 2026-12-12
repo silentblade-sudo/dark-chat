@@ -333,6 +333,8 @@ function applyProfile(st) {
   badge.className = `role-badge role-${me.role}`;
   $('#logoutBtn').classList.toggle('hidden', !state.authRequired);
   $('#openAccessBtn').classList.toggle('hidden', !(me.role === 'owner' && state.authRequired));
+  $('#openJournalBtn').classList.toggle('hidden', !(me.role === 'owner' && state.authRequired));
+  if (me.role === 'owner' && state.authRequired) startJournalBadge();
 }
 
 $('#logoutBtn').addEventListener('click', async () => {
@@ -343,6 +345,124 @@ $('#logoutBtn').addEventListener('click', async () => {
   localStorage.removeItem(LS.userName);
   localStorage.removeItem(LS.lastSession);
   location.reload();
+});
+
+/* ─────────────────────── журнал и отчёты (Командир) ─────────────────────── */
+
+const JOURNAL = { tab: 'incidents', timer: null, summary: null };
+const ROLE_SHORT = { friend: 'Свой', guest: 'Гость' };
+
+async function refreshJournalBadge() {
+  if (!isOwner() || !state.authRequired) return;
+  try {
+    const s = await api('/api/admin/activity/summary');
+    JOURNAL.summary = s;
+    const badge = $('#journalBadge');
+    badge.textContent = s.unreviewed_incidents > 99 ? '99+' : String(s.unreviewed_incidents);
+    badge.classList.toggle('hidden', !s.unreviewed_incidents);
+    badge.title = `Непроверенных инцидентов: ${s.unreviewed_incidents} · новых сообщений: ${s.new_messages}`;
+  } catch { /* не критично */ }
+}
+
+function startJournalBadge() {
+  refreshJournalBadge();
+  clearInterval(JOURNAL.timer);
+  JOURNAL.timer = setInterval(refreshJournalBadge, 60000);
+}
+
+function renderJournalSummary(s) {
+  const box = $('#jSummary');
+  if (!s) { box.innerHTML = ''; return; }
+  const people = s.users.slice(0, 8).map(u => `
+    <span class="j-person ${u.incidents ? 'hot' : ''}" title="${escapeHtml(u.topics.join(' · '))}">
+      ${escapeHtml(u.user_name || '?')} <i>${u.messages}</i>${u.incidents ? ` <em>⚠ ${u.incidents}</em>` : ''}
+    </span>`).join('');
+  box.innerHTML = `
+    <div class="j-stats">
+      <span><b class="${s.unreviewed_incidents ? 'hot' : ''}">${s.unreviewed_incidents}</b> непроверенных инцидентов</span>
+      <span><b>${s.new_messages}</b> новых сообщений</span>
+      <span><b>${s.new_visitors}</b> новых собеседников</span>
+      <span class="muted">за ${s.days} дн.</span>
+    </div>
+    ${people ? `<div class="j-people">${people}</div>` : ''}`;
+  const sel = $('#jUser');
+  const cur = sel.value;
+  sel.innerHTML = '<option value="">Все собеседники</option>' + s.users.map(u =>
+    `<option value="${escapeHtml(u.user_id)}">${escapeHtml(u.user_name || '?')} · ${ROLE_SHORT[u.role] || u.role}</option>`).join('');
+  if (s.users.some(u => u.user_id === cur)) sel.value = cur;
+}
+
+function journalEntry(e) {
+  const chat = e.chat_id && e.chat_exists
+    ? `<button class="tool-btn" data-act="open" title="Открыть чат">↗ ${escapeHtml(e.chat_title || 'чат')}</button>`
+    : (e.chat_id ? '<span class="muted">чат удалён</span>' : '');
+  const reviewBtn = e.reviewed_by_owner ? '<span class="j-ok">✓ проверено</span>'
+    : `<button class="tool-btn" data-act="review" title="Отметить проверенным">✓ Проверено</button>`;
+  return `
+    <div class="j-item ${e.is_incident ? 'incident' : ''} ${e.reviewed_by_owner ? 'reviewed' : ''}" data-id="${e.id}" data-chat="${escapeHtml(e.chat_id || '')}">
+      <div class="j-top">
+        <span class="role-badge role-${e.role}">${ROLE_SHORT[e.role] || e.role}</span>
+        <b class="j-name">${escapeHtml(e.user_name || '?')}</b>
+        <span class="j-time">${fmtTime(e.timestamp)}</span>
+        ${e.is_incident ? `<span class="j-reason" title="${e.incident_source === 'model' ? 'Отметила модель' : 'Сработал фильтр'}">⚠ ${escapeHtml(e.incident_reason || 'инцидент')}</span>` : ''}
+        <span class="j-actions">${chat}${reviewBtn}</span>
+      </div>
+      <blockquote class="j-quote">${escapeHtml(e.user_message || '—')}</blockquote>
+      ${e.assistant_reply ? `<details class="j-reply"><summary>Ответ DARK</summary><div>${escapeHtml(e.assistant_reply)}</div></details>` : ''}
+    </div>`;
+}
+
+async function loadJournal() {
+  const list = $('#journalList');
+  const params = new URLSearchParams({ limit: '200' });
+  if (JOURNAL.tab === 'incidents') params.set('incidents_only', 'true');
+  if ($('#jUnreviewed').checked) params.set('unreviewed_only', 'true');
+  if ($('#jUser').value) params.set('user_id', $('#jUser').value);
+  try {
+    const [items, summary] = await Promise.all([api(`/api/admin/activity?${params}`), api('/api/admin/activity/summary')]);
+    JOURNAL.summary = summary;
+    renderJournalSummary(summary);
+    $('#jIncCount').textContent = summary.unreviewed_incidents || '';
+    $('#jActCount').textContent = summary.new_messages || '';
+    list.innerHTML = items.length ? items.map(journalEntry).join('') : `<div class="empty">${
+      JOURNAL.tab === 'incidents' ? 'Выпадов против Командира не зафиксировано.' : 'Друзья и гости пока не писали.'}</div>`;
+  } catch (err) {
+    list.innerHTML = `<div class="empty">${escapeHtml(err.message)}</div>`;
+  }
+  refreshJournalBadge();
+}
+
+$('#openJournalBtn').addEventListener('click', () => { openModal('#journalModal'); closeSidebar(); loadJournal(); });
+$$('.journal-tab').forEach(b => b.addEventListener('click', () => {
+  JOURNAL.tab = b.dataset.tab;
+  $$('.journal-tab').forEach(x => x.classList.toggle('active', x === b));
+  loadJournal();
+}));
+$('#jUnreviewed').addEventListener('change', loadJournal);
+$('#jUser').addEventListener('change', loadJournal);
+$('#jMarkAll').addEventListener('click', async () => {
+  const inc = JOURNAL.tab === 'incidents';
+  const ids = $$('.j-item:not(.reviewed)', $('#journalList')).map(n => Number(n.dataset.id));
+  if (!ids.length) { toast('Нечего отмечать'); return; }
+  try {
+    const r = await api('/api/admin/activity/mark-reviewed', { method: 'POST', body: { ids, incidents_only: inc } });
+    toast(`Отмечено проверенным: ${r.marked}`, 'ok');
+    loadJournal();
+  } catch (err) { toast(err.message, 'error'); }
+});
+$('#journalList').addEventListener('click', async e => {
+  const btn = e.target.closest('button[data-act]');
+  if (!btn) return;
+  const item = btn.closest('.j-item');
+  if (btn.dataset.act === 'open') {
+    closeModal($('#journalModal'));
+    await openSession(item.dataset.chat);
+    return;
+  }
+  try {
+    await api('/api/admin/activity/mark-reviewed', { method: 'POST', body: { ids: [Number(item.dataset.id)] } });
+    loadJournal();
+  } catch (err) { toast(err.message, 'error'); }
 });
 
 /* ─────────────────────── доступ и коды (Командир) ─────────────────────── */
