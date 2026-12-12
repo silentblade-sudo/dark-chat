@@ -20,6 +20,7 @@ CATEGORY_LABELS = {
     "rule": "Правило",
     "context": "Контекст",
     "note": "Заметка",
+    "dossier": "Досье",
 }
 
 _WORD = re.compile(r"[\wё]+", re.IGNORECASE)

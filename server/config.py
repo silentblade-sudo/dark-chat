@@ -106,6 +106,10 @@ FIREBASE_TIMEOUT: float = _float("FIREBASE_TIMEOUT", 15.0)
 ATTACH_MAX_FILES: int = int(os.getenv("ATTACH_MAX_FILES", "10"))
 ATTACH_MAX_CHARS: int = int(os.getenv("ATTACH_MAX_CHARS", "1000000"))           # один файл, сохраняется в БД
 ATTACH_MAX_TOTAL_CHARS: int = int(os.getenv("ATTACH_MAX_TOTAL_CHARS", "2000000"))  # все файлы сообщения
+# Фото и скриншоты (PNG/JPG/WEBP/GIF): хранятся рядом с сообщением, Gemini получает их как картинки
+ATTACH_IMAGE_MAX_BYTES: int = int(os.getenv("ATTACH_IMAGE_MAX_BYTES", str(5 * 1024 * 1024)))   # одна картинка
+ATTACH_IMAGE_MAX_TOTAL: int = int(os.getenv("ATTACH_IMAGE_MAX_TOTAL", str(16 * 1024 * 1024)))  # все в сообщении
+IMAGES_IN_CONTEXT: int = int(os.getenv("IMAGES_IN_CONTEXT", "6"))  # сколько последних картинок чата видит модель
 # Файлы получают всё окно модели, кроме места под системный промпт и ответ (ATTACH_PROMPT_RESERVE + RESPONSE_RESERVE).
 # Урезаются только если не влезают в окно самой модели — иначе Ollama молча отрезала бы начало промпта.
 ATTACH_CONTEXT_SHARE: float = float(os.getenv("ATTACH_CONTEXT_SHARE", "1.0"))

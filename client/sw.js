@@ -5,12 +5,13 @@
  * Стратегия для оболочки: сначала сеть (чтобы обновления интерфейса приходили сразу),
  * при недоступности сервера — копия из кэша.
  */
-const CACHE = 'dark-shell-v7';
+const CACHE = 'dark-shell-v8';
 const SHELL = [
   '/',
   '/index.html',
   '/style.css',
   '/app.js',
+  '/memimport.js',
   '/manifest.webmanifest',
   '/icons/icon-192.png',
   '/icons/icon-512.png',

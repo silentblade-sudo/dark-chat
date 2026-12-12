@@ -1239,6 +1239,9 @@ async function runStream(url, body, opts) {
         if (!text) content.innerHTML = `<span class="msg-status">${escapeHtml(ev.message)}</span>`;
         el.composerHint.textContent = ev.message;
         break;
+      case 'notice':
+        toast(ev.message, 'error');
+        break;
       case 'model_switch': {
         toast(`${ev.from}: ${ev.reason}. Отвечает ${ev.to}`);
         const st = $('.msg-stats', botNode);
@@ -1379,7 +1382,9 @@ async function sendMessage() {
   await runStream('/api/chat/stream', {
     session_id: state.currentId,
     message: text,
-    attachments: files.map(a => ({ name: a.name, ext: a.ext, content: a.content })),
+    attachments: files.map(a => isImageAtt(a)
+      ? { name: a.name, ext: a.ext, data: a.data }
+      : { name: a.name, ext: a.ext, content: a.content }),
     model: el.modelSelect.value || null,
     preset_id: Number(el.presetSelect.value) || null,
     use_memory: el.useMemory.checked,
@@ -1410,7 +1415,13 @@ const ATTACH = {
   maxChars: 1000000,           // столько сервер сохраняет из одного файла
   exts: ['json', 'txt', 'md', 'markdown', 'csv', 'tsv', 'log', 'xml', 'yaml', 'yml', 'ini', 'toml',
          'html', 'htm', 'sql', 'py', 'js', 'ts'],
+  images: { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif' },
+  imageMaxBytes: 25 * 1024 * 1024,  // больше не открываем вовсе
+  imageSendBytes: 4.5 * 1024 * 1024, // больше — сжимаем в браузере (сервер принимает до 5 МБ)
+  imageMaxSide: 2560,               // скриншоты с мелким текстом остаются читаемыми
 };
+const imageSrc = a => a.url || (a.data ? `data:${a.mime || 'image/png'};base64,${a.data}` : '');
+const isImageAtt = a => a.kind === 'image';
 state.attachments = [];
 
 function fmtSize(n) {
@@ -1430,11 +1441,67 @@ function jsonSummary(v) {
   return typeof v === 'string' ? 'строка' : typeof v;
 }
 
+function fileToDataURL(file) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(r.result);
+    r.onerror = () => reject(new Error(`Не удалось прочитать «${file.name}»`));
+    r.readAsDataURL(file);
+  });
+}
+
+function loadImage(url) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('Файл не открывается как изображение'));
+    img.src = url;
+  });
+}
+
+/** Фото/скриншот: большие сжимаем (до 2560 px по длинной стороне), мелкие отправляем как есть. */
+async function readImage(file, ext) {
+  if (file.size > ATTACH.imageMaxBytes) {
+    throw new Error(`«${file.name}» весит ${fmtSize(file.size)} — максимум ${fmtSize(ATTACH.imageMaxBytes)}.`);
+  }
+  let url = await fileToDataURL(file);
+  let mime = ATTACH.images[ext] || file.type || 'image/png';
+  const img = await loadImage(url).catch(() => { throw new Error(`«${file.name}» не открывается как картинка.`); });
+  let { naturalWidth: w, naturalHeight: h } = img;
+  const tooBig = file.size > ATTACH.imageSendBytes || Math.max(w, h) > ATTACH.imageMaxSide * 1.5;
+  let compressed = false;
+  if (tooBig && ext !== 'gif') {
+    const k = Math.min(1, ATTACH.imageMaxSide / Math.max(w, h));
+    w = Math.round(w * k); h = Math.round(h * k);
+    const canvas = document.createElement('canvas');
+    canvas.width = w; canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#fff'; // прозрачный PNG не станет чёрным в JPEG
+    ctx.fillRect(0, 0, w, h);
+    ctx.drawImage(img, 0, 0, w, h);
+    for (const q of [0.9, 0.82, 0.72, 0.6]) {
+      url = canvas.toDataURL('image/jpeg', q);
+      if (url.length * 0.75 <= ATTACH.imageSendBytes) break;
+    }
+    mime = 'image/jpeg';
+    compressed = true;
+  }
+  const data = url.split(',', 2)[1] || '';
+  const bytes = Math.round(data.length * 0.75);
+  if (bytes > ATTACH.imageSendBytes * 1.1) throw new Error(`«${file.name}» слишком тяжёлый даже после сжатия.`);
+  let name = file.name || `скриншот.${ext}`;
+  if (compressed && !/\.jpe?g$/i.test(name)) name = name.replace(/\.[^.]+$/, '') + '.jpg';
+  return { name, ext: compressed ? 'jpg' : ext, kind: 'image', mime, size: bytes, data, url,
+           summary: `${w}×${h}${compressed ? ' · сжато' : ''}` };
+}
+
 /** Читает файл как текст и готовит вложение. Для JSON — проверка и красивое форматирование. */
 async function readAttachment(file) {
-  const ext = (file.name.includes('.') ? file.name.split('.').pop() : '').toLowerCase();
+  let ext = (file.name.includes('.') ? file.name.split('.').pop() : '').toLowerCase();
+  if (!ATTACH.images[ext] && /^image\/(png|jpeg|webp|gif)$/.test(file.type)) ext = file.type.split('/')[1].replace('jpeg', 'jpg');
+  if (ATTACH.images[ext]) return readImage(file, ext);
   if (!ATTACH.exts.includes(ext)) {
-    throw new Error(`«${file.name}»: формат .${ext || '?'} не поддерживается. Можно: ${ATTACH.exts.map(e => '.' + e).join(', ')}`);
+    throw new Error(`«${file.name}»: формат .${ext || '?'} не поддерживается. Можно: картинки PNG, JPG, WEBP, GIF и файлы ${ATTACH.exts.map(e => '.' + e).join(', ')}`);
   }
   if (file.size > ATTACH.maxBytes) {
     throw new Error(`«${file.name}» весит ${fmtSize(file.size)} — максимум ${fmtSize(ATTACH.maxBytes)}.`);
@@ -1464,6 +1531,7 @@ async function readAttachment(file) {
 }
 
 async function addFiles(files) {
+  let images = 0;
   for (const file of files) {
     if (state.attachments.length >= ATTACH.maxFiles) {
       toast(`Можно прикрепить не больше ${ATTACH.maxFiles} файлов`, 'error');
@@ -1472,6 +1540,7 @@ async function addFiles(files) {
     try {
       const item = await readAttachment(file);
       state.attachments.push(item);
+      if (isImageAtt(item)) images++;
       if (item.jsonValid === false) {
         darkAlert('JSON с ошибкой',
           `В «${item.name}» ошибка синтаксиса JSON: ${item.jsonError}. ` +
@@ -1485,9 +1554,22 @@ async function addFiles(files) {
     }
   }
   renderAttachList();
+  if (images && !isGeminiModel(el.modelSelect.value)) {
+    toast(`${el.modelSelect.value || 'Эта модель'} не видит картинки — для фото и скриншотов выбери Gemini`, 'error');
+  }
 }
 
 function attachChip(a, { removable = false, index = 0 } = {}) {
+  if (isImageAtt(a)) {
+    const meta = [a.size || a.bytes ? fmtSize(a.size || a.bytes) : '', a.summary || (a.mime || '').split('/')[1]?.toUpperCase()]
+      .filter(Boolean).join(' · ');
+    return `<span class="attach-chip attach-image" data-index="${index}" title="${escapeHtml(a.name)}">
+      <img class="attach-thumb" src="${imageSrc(a)}" alt="" />
+      <span class="attach-name">${escapeHtml(a.name)}</span>
+      <span class="attach-meta">${escapeHtml(meta)}</span>
+      ${removable ? `<button type="button" class="attach-remove" data-index="${index}" title="Убрать картинку" aria-label="Убрать картинку ${escapeHtml(a.name)}">✕</button>` : ''}
+    </span>`;
+  }
   const ok = a.jsonValid ?? a.json_valid;
   const meta = [a.size ? fmtSize(a.size) : (a.chars ? `${a.chars.toLocaleString('ru')} симв.` : ''),
     a.summary || (a.ext === 'json' ? (ok ? 'JSON' : 'невалидный JSON') : a.ext?.toUpperCase())]
@@ -1521,16 +1603,45 @@ $('#attachList').addEventListener('click', e => {
   renderAttachList();
   el.input.focus();
 });
-// перетаскивание файлов на поле ввода
+// перетаскивание файлов и картинок в любое место окна чата
 const composerEl = $('#composer');
-['dragenter', 'dragover'].forEach(t => composerEl.addEventListener(t, e => {
-  if ([...(e.dataTransfer?.types || [])].includes('Files')) { e.preventDefault(); composerEl.classList.add('drag-over'); }
-}));
-['dragleave', 'drop'].forEach(t => composerEl.addEventListener(t, () => composerEl.classList.remove('drag-over')));
-composerEl.addEventListener('drop', e => {
+const chatArea = $('main.main');
+let dragDepth = 0;
+const hasFiles = e => [...(e.dataTransfer?.types || [])].includes('Files');
+chatArea.addEventListener('dragenter', e => {
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  dragDepth++;
+  chatArea.classList.add('drag-over');
+});
+chatArea.addEventListener('dragover', e => { if (hasFiles(e)) e.preventDefault(); });
+chatArea.addEventListener('dragleave', () => {
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (!dragDepth) chatArea.classList.remove('drag-over');
+});
+chatArea.addEventListener('drop', e => {
+  dragDepth = 0;
+  chatArea.classList.remove('drag-over');
   if (!e.dataTransfer?.files?.length) return;
   e.preventDefault();
   addFiles([...e.dataTransfer.files]);
+  el.input.focus();
+});
+const localStamp = (d = new Date()) => {
+  const p = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}_${p(d.getHours())}-${p(d.getMinutes())}-${p(d.getSeconds())}`;
+};
+// Ctrl+V: скриншот или скопированный файл из буфера обмена
+el.input.addEventListener('paste', e => {
+  const cd = e.clipboardData;
+  const files = [...(cd?.files || [])];
+  if (!files.length) return;
+  const text = cd.getData('text/plain');
+  // из Word/браузера вместе с текстом иногда прилетает картинка-копия — тогда вставляем просто текст
+  if (text && !files.every(f => f.type.startsWith('image/') && !cd.types.includes('text/html'))) return;
+  e.preventDefault();
+  addFiles(files.map((f, i) => (f.name && f.name !== 'image.png') ? f
+    : new File([f], `скриншот-${localStamp()}${i ? '-' + i : ''}.${(f.type.split('/')[1] || 'png').replace('jpeg', 'jpg')}`, { type: f.type })));
 });
 
 /** Файлы в сообщении чата: бейдж + раскрываемый просмотр содержимого. */
@@ -1538,7 +1649,22 @@ function renderMessageFiles(node, files) {
   if (!files?.length) return;
   const box = document.createElement('div');
   box.className = 'msg-files';
-  files.forEach((a, i) => {
+  const pics = files.filter(isImageAtt);
+  if (pics.length) {
+    const grid = document.createElement('div');
+    grid.className = `msg-images${pics.length === 1 ? ' single' : ''}`;
+    pics.forEach(a => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'msg-image';
+      b.title = `${a.name} — открыть в полный размер`;
+      b.innerHTML = `<img src="${imageSrc(a)}" alt="${escapeHtml(a.name)}" loading="lazy" />`;
+      b.addEventListener('click', () => openLightbox(imageSrc(a), a.name));
+      grid.appendChild(b);
+    });
+    box.appendChild(grid);
+  }
+  files.filter(a => !isImageAtt(a)).forEach((a, i) => {
     const d = document.createElement('details');
     d.className = 'msg-file';
     d.innerHTML = `<summary>${attachChip(a, { index: i })}</summary><pre class="msg-file-body"></pre>`;
@@ -1548,6 +1674,23 @@ function renderMessageFiles(node, files) {
     box.appendChild(d);
   });
   $('.msg-body', node).insertBefore(box, $('.msg-content-wrap', node));
+}
+
+/** Картинка во весь экран: клик или Esc — закрыть. */
+function openLightbox(src, name) {
+  const box = document.createElement('div');
+  box.className = 'lightbox';
+  box.setAttribute('role', 'dialog');
+  box.setAttribute('aria-label', name || 'Изображение');
+  box.innerHTML = `<img src="${src}" alt="${escapeHtml(name || '')}" />
+    <div class="lightbox-bar"><span>${escapeHtml(name || '')}</span>
+      <a class="tool-btn" href="${src}" download="${escapeHtml(name || 'image')}">⤓ Скачать</a>
+      <button type="button" class="tool-btn" data-close>✕</button></div>`;
+  const close = () => { box.remove(); document.removeEventListener('keydown', onKey, true); };
+  const onKey = e => { if (e.key === 'Escape') { e.stopPropagation(); close(); } };
+  box.addEventListener('click', e => { if (!e.target.closest('a')) close(); });
+  document.addEventListener('keydown', onKey, true);
+  document.body.appendChild(box);
 }
 
 /* ─────────────────────── экспорт и импорт чатов (JSON) ─────────────────────── */
@@ -1905,6 +2048,134 @@ $('#memoryList').addEventListener('click', async e => {
     await loadMemory();
     refreshMemoryCount();
   } catch (err) { toast(err.message, 'error'); }
+});
+
+/* ─────────────────────── импорт JSON в «Долгую память» (Командир) ─────────────────────── */
+
+const normMem = t => String(t || '').split(/\s+/).filter(Boolean).join(' ').toLowerCase();
+const titleMem = t => normMem(String(t || '').trim().split('\n', 1)[0]);
+
+/** Окно подтверждения: что распознано, сколько новых, единые приоритет/видимость. */
+function memImportDialog(files, records, errors = []) {
+  return new Promise(resolve => {
+    const fresh = records.filter(r => !r.dup);
+    const overlay = document.createElement('div');
+    overlay.className = 'dlg-overlay';
+    const prOpts = ['<option value="auto">Авто — по типу данных</option>']
+      .concat(Array.from({ length: 10 }, (_, i) => `<option value="${i + 1}">${i + 1}</option>`)).join('');
+    overlay.innerHTML = `
+      <form class="dlg-card mem-import-card" role="dialog" aria-modal="true" aria-labelledby="miTitle">
+        <div class="dlg-head"><div class="dlg-icon">⤒</div><h3 id="miTitle">Импорт в «Долгую память»</h3></div>
+        <ul class="mi-files">${files.map(f => `<li><b>${escapeHtml(f.name)}</b> — ${escapeHtml(f.label)} · ${f.count} зап.</li>`).join('')}
+          ${errors.map(e => `<li class="mi-error"><b>${escapeHtml(e.name)}</b> — невалидный JSON, пропущен: ${escapeHtml(e.message)}</li>`).join('')}</ul>
+        <div class="mi-stats">
+          <span>Всего: <b>${records.length}</b></span>
+          <span>Новых: <b class="ok">${fresh.length}</b></span>
+          <span>Дубликатов: <b class="${records.length - fresh.length ? 'warn' : ''}">${records.length - fresh.length}</b></span>
+        </div>
+        <div class="grid-2 mi-opts">
+          <label class="field"><span>Приоритет</span><select id="miPriority">${prOpts}</select></label>
+          <label class="field"><span>Видимость</span><select id="miScope">
+            <option value="auto">Авто — по типу данных</option>
+            <option value="owner_only">🔒 Только для Командира</option>
+            <option value="all">👁 Для всех · досье</option>
+          </select></label>
+        </div>
+        <label class="check"><input type="checkbox" id="miSkipDup" checked /><span>Пропустить дубликаты (по имени, заголовку или тексту)</span></label>
+        <p class="mi-hint">Авто: досье предателей — приоритет 8, остальные досье — 7, «Ветвящиеся заметки» — 5 (6 с толкованием); всё «Только для Командира». Прочий JSON — категория, приоритет и видимость из формы «Новая запись».</p>
+        ${fresh.length ? `<details class="mi-preview"><summary>Пример записей</summary>${fresh.slice(0, 3).map(r =>
+          `<pre>${escapeHtml(r.content.length > 400 ? r.content.slice(0, 400) + '…' : r.content)}</pre>`).join('')}</details>` : ''}
+        <div class="dlg-actions">
+          <button type="button" class="btn btn-ghost" data-act="cancel">Отмена</button>
+          <button type="submit" class="btn btn-primary" id="miOk">Сохранить</button>
+        </div>
+      </form>`;
+    const form = $('form', overlay);
+    const okBtn = $('#miOk', overlay);
+    const skip = $('#miSkipDup', overlay);
+    const updateOk = () => {
+      const n = skip.checked ? fresh.length : records.length;
+      okBtn.textContent = `Сохранить ${n}`;
+      okBtn.disabled = !n;
+    };
+    skip.addEventListener('change', updateOk);
+    updateOk();
+    const done = v => { overlay.remove(); document.removeEventListener('keydown', onKey, true); resolve(v); };
+    const onKey = e => { if (e.key === 'Escape') { e.stopPropagation(); done(null); } };
+    document.addEventListener('keydown', onKey, true);
+    $('[data-act="cancel"]', overlay).addEventListener('click', () => done(null));
+    overlay.addEventListener('mousedown', e => { if (e.target === overlay) done(null); });
+    form.addEventListener('submit', e => {
+      e.preventDefault();
+      done({ priority: $('#miPriority', overlay).value, scope: $('#miScope', overlay).value, skipDup: skip.checked });
+    });
+    document.body.appendChild(overlay);
+    okBtn.focus();
+  });
+}
+
+async function importMemoryFiles(fileList) {
+  const files = [];
+  const errors = [];
+  let records = [];
+  for (const file of fileList) {
+    let data;
+    try {
+      data = JSON.parse(await file.text());
+    } catch (e) {
+      errors.push({ name: file.name, message: e.message });
+      continue;
+    }
+    const res = MemImport.parse(data, file.name.replace(/\.json$/i, ''));
+    files.push({ name: file.name, label: res.label, count: res.records.length });
+    records = records.concat(res.records);
+  }
+  if (!records.length) {
+    if (errors.length) {
+      darkAlert('Невалидный JSON', errors.map(e => `«${e.name}» не читается как JSON: ${e.message}`).join('\n'), { icon: '⚠' });
+    } else if (files.length) toast('В файлах не нашлось записей для памяти', 'error');
+    return;
+  }
+  // дубликаты: такие же текст или заголовок (для досье заголовок — «Досье: имя») уже есть в памяти или в этом же импорте
+  let existing = [];
+  try { existing = await api('/api/memory'); } catch (e) { toast(e.message, 'error'); return; }
+  const texts = new Set(existing.map(m => normMem(m.content)));
+  const titles = new Set(existing.map(m => titleMem(m.content)));
+  for (const r of records) {
+    const n = normMem(r.content), t = titleMem(r.content);
+    r.dup = texts.has(n) || (t.length >= 8 && titles.has(t));
+    texts.add(n); titles.add(t);
+  }
+  const choice = await memImportDialog(files, records, errors);
+  if (!choice) return;
+  const form = { category: $('#memCategory').value || 'note', priority: Number($('#memPriority').value) || 5,
+                 scope: $('#memScope').value || 'owner_only' };
+  const items = records.filter(r => !(choice.skipDup && r.dup)).map(r => ({
+    category: r.category || (r.auto ? 'note' : form.category),
+    content: r.content,
+    priority: choice.priority !== 'auto' ? Number(choice.priority) : (r.priority ?? form.priority),
+    scope: choice.scope !== 'auto' ? choice.scope : (r.scope || (r.auto ? 'owner_only' : form.scope)),
+    pinned: !!r.pinned,
+  }));
+  let added = 0, skipped = 0;
+  try {
+    for (let i = 0; i < items.length; i += 500) {
+      const res = await api('/api/memory/import', { method: 'POST', body: { items: items.slice(i, i + 500), skip_duplicates: choice.skipDup } });
+      added += res.added; skipped += res.skipped;
+    }
+    toast(`В память добавлено: ${added}${skipped ? ` · пропущено дубликатов: ${skipped}` : ''}`, 'ok');
+  } catch (e) {
+    toast(`Импорт не удался${added ? ` (успели добавить ${added})` : ''}: ${e.message}`, 'error');
+  }
+  await loadMemory();
+  refreshMemoryCount();
+}
+
+$('#memImportBtn').addEventListener('click', () => $('#memImportInput').click());
+$('#memImportInput').addEventListener('change', async e => {
+  const list = [...e.target.files];
+  e.target.value = '';
+  if (list.length) await importMemoryFiles(list);
 });
 
 /* ─────────────────────── редактор пресетов ─────────────────────── */

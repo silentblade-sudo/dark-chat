@@ -597,6 +597,19 @@ def delete_access_code(code: str) -> bool:
         return conn.execute("DELETE FROM access_codes WHERE code = ?", (code,)).rowcount > 0
 
 
+def create_memories(items: list[dict[str, Any]]) -> int:
+    """Пакетная запись памяти (импорт JSON) одной транзакцией."""
+    ts = now()
+    with get_conn() as conn:
+        conn.executemany(
+            """INSERT INTO memory_items (category, content, priority, pinned, is_active, scope, created_at, updated_at)
+               VALUES (?, ?, ?, ?, 1, ?, ?, ?)""",
+            [(it["category"], it["content"].strip(), int(it.get("priority", 5)), int(bool(it.get("pinned"))),
+              it.get("scope") if it.get("scope") in ("all", "owner_only") else "owner_only", ts, ts) for it in items],
+        )
+    return len(items)
+
+
 # ───────────────────────── журнал активности друзей и гостей ─────────────────────────
 
 def _activity(row: Optional[sqlite3.Row]) -> Optional[dict[str, Any]]:

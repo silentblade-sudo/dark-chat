@@ -27,7 +27,7 @@ from .memory import CATEGORY_LABELS, format_memory_block, select_memory
 from .speech import clean_for_speech
 from .prompts import (ANALYSIS_INSTRUCTIONS, CASUAL_INSTRUCTIONS, CHAT_SUMMARY_HEADER, CLASSIFY_SYSTEM,
                       COMPACT_SYSTEM, CONFLICT_INSTRUCTIONS, CORE_RULES, GEMINI_RULES, STYLE_REMINDER, SUMMARIZE_SYSTEM,
-                      build_analysis_message, interlocutor_block, looks_like_conversation)
+                      build_analysis_message, capabilities_block, interlocutor_block, looks_like_conversation)
 
 log = logging.getLogger("dark_chat")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
@@ -367,6 +367,48 @@ async def tts(body: TTSRequest) -> Response:
     return Response(audio, media_type="audio/mpeg", headers={"Cache-Control": "private, max-age=86400"})
 
 
+class MemoryImportItem(BaseModel):
+    category: str = "note"
+    content: str = Field(min_length=1, max_length=8000)
+    priority: int = Field(5, ge=1, le=10)
+    pinned: bool = False
+    scope: Literal["all", "owner_only"] = "owner_only"
+
+
+class MemoryImportIn(BaseModel):
+    items: list[MemoryImportItem] = Field(max_length=5000)
+    skip_duplicates: bool = True
+
+
+def _memory_title(text: str) -> str:
+    return " ".join(text.strip().split("\n", 1)[0].split()).casefold()
+
+
+def _memory_norm(text: str) -> str:
+    return " ".join(text.split()).casefold()
+
+
+@app.post("/api/memory/import")
+async def memory_import(body: MemoryImportIn) -> dict[str, int]:
+    """Пакетный импорт записей (из JSON-файлов в окне «Долгая память»). Дубликаты — по тексту или заголовку."""
+    _require_owner()
+    existing = db.list_memory()
+    seen_text = {_memory_norm(m["content"]) for m in existing}
+    seen_title = {_memory_title(m["content"]) for m in existing}
+    fresh, skipped = [], 0
+    for it in body.items:
+        _check_category(it.category)
+        norm, title = _memory_norm(it.content), _memory_title(it.content)
+        if body.skip_duplicates and (norm in seen_text or (len(title) >= 8 and title in seen_title)):
+            skipped += 1
+            continue
+        seen_text.add(norm)
+        seen_title.add(title)
+        fresh.append(it.model_dump())
+    added = db.create_memories(fresh)
+    return {"added": added, "skipped": skipped, "total": len(body.items)}
+
+
 @app.get("/api/memory/categories")
 async def memory_categories() -> dict[str, str]:
     return CATEGORY_LABELS
@@ -688,7 +730,8 @@ def _build_system(preset: dict[str, Any], query_texts: list[str], use_memory: bo
     user = auth.current_user()
     owner = auth.is_owner(user)
     # кто сейчас пишет и протокол лояльности — сразу после базовых правил DARK
-    parts = [preset["system_prompt"].strip(), CORE_RULES.strip(), interlocutor_block(user, config.OWNER_NAME)]
+    parts = [preset["system_prompt"].strip(), CORE_RULES.strip(), interlocutor_block(user, config.OWNER_NAME),
+             capabilities_block(owner, bool(model) and llm.supports_images(model or ""))]
     if chat_context:
         # сводка начала чата меняется редко — ставим её до переменной части (память/инструкции)
         parts.append(chat_context.strip())
@@ -768,12 +811,31 @@ def _attach_budget(model: Optional[str]) -> int:
     return max(300, int(room * config.ATTACH_CONTEXT_SHARE))
 
 
-def _for_model(msg: dict[str, Any], model: Optional[str]) -> dict[str, Any]:
-    """Копия сообщения, где к словам человека добавлено содержимое прикреплённых файлов."""
+def _for_model(msg: dict[str, Any], model: Optional[str], with_images: bool = True) -> dict[str, Any]:
+    """Копия сообщения, где к словам человека добавлено содержимое прикреплённых файлов.
+    Картинки для Gemini — в поле images (байты + mimeType), в текст идёт только пометка."""
     if not msg.get("attachments"):
         return msg
-    return {**msg, "content": att_mod.model_text(msg["content"], msg["attachments"], _attach_budget(model),
-                                                 _clip_tokens, _approx_tokens)}
+    vision = bool(model) and llm.supports_images(model or "")
+    images = [{"mime": a["mime"], "data": a["data"]} for a in msg["attachments"]
+              if att_mod.is_image(a) and a.get("data")] if vision and with_images else []
+    out = {**msg, "content": att_mod.model_text(msg["content"], msg["attachments"], _attach_budget(model),
+                                                _clip_tokens, _approx_tokens, vision=vision,
+                                                images_sent=bool(images))}
+    if images:
+        out["images"] = images
+    return out
+
+
+def _with_recent_images(messages: list[dict[str, Any]], model: Optional[str]) -> list[dict[str, Any]]:
+    """История для модели: картинки получают только последние IMAGES_IN_CONTEXT штук — запрос не раздувается."""
+    left = config.IMAGES_IN_CONTEXT
+    out = []
+    for m in reversed(messages):
+        n = sum(1 for a in m.get("attachments") or [] if att_mod.is_image(a))
+        out.append(_for_model(m, model, with_images=left > 0))
+        left -= n
+    return list(reversed(out))
 
 
 def _chat_context_block(session_id: str, summary: str, upto: int,
@@ -797,7 +859,7 @@ def _plan_context(session_id: str, preset: dict[str, Any], use_memory: bool,
     Если хвост не влезает в окно — возвращает в fold самые старые сообщения для сжатия."""
     sess = db.get_session(session_id) or {}
     summary, upto = sess.get("chat_summary") or "", int(sess.get("summary_upto") or 0)
-    history = [_for_model(m, model) for m in db.get_messages_after(session_id, upto)]
+    history = _with_recent_images(db.get_messages_after(session_id, upto), model)
     ctx_block = _chat_context_block(session_id, summary, upto, model)
     system, mem_count = _build_system(preset, [m["content"] for m in history[-4:]],
                                       use_memory, extra, ctx_block, model)
@@ -984,6 +1046,10 @@ def _stream_reply(session: dict[str, Any], preset: dict[str, Any], model: str, u
                     "model": model,
                     "preset_id": preset["id"],
                 })
+                if any(att_mod.is_image(a) for a in attachments or []) and not llm.supports_images(model):
+                    yield _sse({"type": "notice", "message":
+                                f"{model} не умеет смотреть картинки — DARK увидит только имя файла. "
+                                "Для фото и скриншотов выбери модель Gemini."})
 
                 # 1) переписка: бытовуха или конфликт (короткий отдельный запрос к модели)
                 extra, mode, opts = extra_system, None, {}

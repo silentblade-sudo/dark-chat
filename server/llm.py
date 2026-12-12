@@ -8,6 +8,8 @@
 """
 from __future__ import annotations
 
+import base64
+
 import json
 import logging
 import re
@@ -122,11 +124,20 @@ def _gemini_client() -> Any:
     return _client
 
 
-def _gemini_contents(history: list[dict[str, str]]) -> list[Any]:
+def supports_images(model: str) -> bool:
+    """Картинки умеют смотреть модели Gemini; локальные модели Ollama (qwen) — нет."""
+    return is_gemini(model)
+
+
+def _gemini_contents(history: list[dict[str, Any]]) -> list[Any]:
     contents = []
     for m in history:
         role = "model" if m["role"] == "assistant" else "user"
-        contents.append(genai_types.Content(role=role, parts=[genai_types.Part(text=m["content"])]))
+        parts = []
+        for img in m.get("images") or []:  # фото и скриншоты — отдельными частями с mimeType
+            parts.append(genai_types.Part.from_bytes(data=base64.b64decode(img["data"]), mime_type=img["mime"]))
+        parts.append(genai_types.Part(text=m["content"]))
+        contents.append(genai_types.Content(role=role, parts=parts))
     return contents
 
 

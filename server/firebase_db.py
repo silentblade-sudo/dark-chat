@@ -153,14 +153,15 @@ class _Client:
     def delete(self, path: str) -> None:
         self.request("DELETE", path, params={"print": "silent"})
 
-    def next_id(self, name: str) -> int:
-        """Атомарный счётчик через ETag (условная запись): параллельные запросы не получат одинаковый id."""
+    def next_id(self, name: str, count: int = 1) -> int:
+        """Атомарный счётчик через ETag (условная запись): параллельные запросы не получат одинаковый id.
+        count > 1 резервирует сразу диапазон: вернётся первый id, следующие — подряд."""
         path = f"settings/counters/{name}"
         for _ in range(20):
             r = self.request("GET", path, headers={"X-Firebase-ETag": "true"})
             cur = int(r.json() or 0)
             etag = r.headers.get("ETag", "")
-            w = self.request("PUT", path, body=cur + 1, headers={"if-match": etag}, ok_statuses=(412,))
+            w = self.request("PUT", path, body=cur + count, headers={"if-match": etag}, ok_statuses=(412,))
             if w.status_code != 412:
                 return cur + 1
         raise FirebaseError("Firebase: не удалось получить новый id (слишком много параллельных записей)")
@@ -618,6 +619,25 @@ def delete_access_code(code: str) -> bool:
     return True
 
 
+def create_memories(items: list[dict[str, Any]]) -> int:
+    """Пакетная запись памяти (импорт JSON): один диапазон id и одна многопутевая запись."""
+    if not items:
+        return 0
+    fb = _fb()
+    first = fb.next_id("memory", len(items))
+    ts = now()
+    patch = {}
+    for n, it in enumerate(items):
+        iid = first + n
+        patch[_ikey(iid)] = {
+            "id": iid, "category": it["category"], "content": it["content"].strip(),
+            "priority": int(it.get("priority", 5)), "pinned": bool(it.get("pinned")), "is_active": True,
+            "source_message_id": None, "scope": it.get("scope") if it.get("scope") in ("all", "owner_only") else "owner_only",
+            "created_at": ts, "updated_at": ts}
+    fb.patch("memory", patch)
+    return len(items)
+
+
 # ───────────────────────── журнал активности (/activity_logs/a{id}) ─────────────────────────
 
 def _akey(i: int) -> str:
@@ -673,5 +693,5 @@ PUBLIC = [
     "get_first_user_message", "set_session_summary", "get_message", "delete_message", "import_chat",
     "list_memory", "get_memory", "create_memory", "update_memory", "delete_memory",
     "list_access_codes", "get_access_code", "create_access_code", "delete_access_code",
-    "add_activity", "list_activity", "mark_activity_reviewed",
+    "add_activity", "list_activity", "mark_activity_reviewed", "create_memories",
 ]

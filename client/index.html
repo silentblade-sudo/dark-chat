@@ -143,7 +143,7 @@
               <span class="ico">📎</span><span class="attach-label">Файл</span>
             </button>
             <input type="file" id="fileInput" multiple hidden
-                   accept=".json,.txt,.md,.markdown,.csv,.tsv,.log,.xml,.yaml,.yml,.ini,.toml,.html,.htm,.sql,.py,.js,.ts,application/json,text/*" />
+                   accept="image/png,image/jpeg,image/webp,image/gif,.png,.jpg,.jpeg,.webp,.gif,.json,.txt,.md,.markdown,.csv,.tsv,.log,.xml,.yaml,.yml,.ini,.toml,.html,.htm,.sql,.py,.js,.ts,application/json,text/*" />
             <button class="btn btn-outline" id="openAnalysisBtn" title="Вставить переписку для стратегического разбора">
               <span class="ico">✉</span> Вставить переписку
             </button>
@@ -212,6 +212,9 @@
             <select id="memFilter">
               <option value="">Все категории</option>
             </select>
+            <button type="button" class="btn btn-outline owner-only mem-import-btn" id="memImportBtn"
+                    title="Загрузить записи из JSON: «Ветвящиеся заметки», досье участников или любой другой JSON">⤒ Импорт JSON</button>
+            <input type="file" id="memImportInput" accept=".json,application/json" multiple hidden />
           </div>
           <div class="memory-list" id="memoryList"></div>
         </div>
@@ -351,6 +354,7 @@
   <script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/dompurify@3.1.6/dist/purify.min.js"></script>
   <script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
+  <script src="memimport.js"></script>
   <script src="app.js"></script>
   <script>
     // PWA: Service Worker кэширует только оболочку интерфейса; /api и SSE всегда идут на сервер
