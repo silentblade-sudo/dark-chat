@@ -545,3 +545,61 @@ input[type="range"] { width: 100%; accent-color: var(--red); }
 .session-check { accent-color: var(--red); margin: 0 8px 0 0; flex: none; width: 15px; height: 15px; cursor: pointer; }
 .session-list.selecting .session-actions { display: none !important; }
 .session-item.picked { border-color: var(--red-dim); background: rgba(127, 29, 29, .2); color: #fff; }
+
+/* ── роли: друзьям и гостям не показываем инструменты Командира ── */
+body.not-owner .owner-only, body.not-owner [data-owner-only] { display: none !important; }
+body.not-owner .memory-layout { grid-template-columns: 1fr; }
+
+/* ── профиль в сайдбаре ── */
+.profile {
+  display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 10px;
+  background: var(--panel-2); border: 1px solid var(--border);
+}
+.profile-avatar {
+  width: 32px; height: 32px; flex: none; border-radius: 50%; display: grid; place-items: center;
+  font: 700 15px/1 var(--font-gothic); color: var(--red-hi); background: var(--bg-2); border: 1px solid var(--red-dim);
+}
+.profile-info { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 3px; }
+.profile-name { font-size: 13.5px; font-weight: 600; color: var(--silver-hi); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.profile-logout { flex: none; }
+.role-badge {
+  align-self: flex-start; font-size: 10px; text-transform: uppercase; letter-spacing: 1px; padding: 1px 7px;
+  border-radius: 4px; border: 1px solid var(--border-2); color: var(--silver);
+}
+.role-badge.role-owner { border-color: var(--red); color: #fca5a5; background: rgba(220, 38, 38, .12); }
+.role-badge.role-friend { border-color: #166534; color: #86efac; background: rgba(22, 101, 52, .15); }
+.role-badge.role-guest { border-color: #854d0e; color: #fcd34d; background: rgba(133, 77, 14, .15); }
+.session-owner {
+  flex: none; max-width: 70px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 10.5px; color: #fcd34d; border: 1px solid #854d0e; border-radius: 4px; padding: 0 5px; margin-left: 4px;
+}
+
+/* ── вход: имя гостя появляется плавно ── */
+.access-name-wrap { display: grid; grid-template-rows: 0fr; opacity: 0; transition: grid-template-rows .25s ease, opacity .25s ease; }
+.access-name-wrap > * { min-height: 0; overflow: hidden; }
+.access-name-wrap.show { grid-template-rows: auto auto; opacity: 1; gap: 6px; }
+.access-name-label { font-size: 12.5px; color: var(--silver); text-transform: uppercase; letter-spacing: .8px; }
+.access-error.ok { color: #86efac; }
+
+/* ── доступ и коды ── */
+.access-help { font-size: 13px; color: var(--muted); margin: 0 0 14px; line-height: 1.5; }
+.code-form { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
+.code-form select, .code-form input { flex: 1 1 150px; min-width: 0; }
+.code-form .btn { flex: none; }
+.code-list { display: flex; flex-direction: column; gap: 6px; }
+.code-item {
+  display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 9px;
+  background: var(--panel-2); border: 1px solid var(--border); flex-wrap: wrap;
+}
+.code-name { flex: 1; min-width: 100px; color: var(--silver-hi); font-size: 13.5px; }
+.code-value { font: 600 13px/1 var(--font-mono); color: var(--text); background: var(--bg-2); padding: 5px 8px; border-radius: 6px; border: 1px solid var(--border-2); user-select: all; }
+.code-date { font-size: 11.5px; color: var(--muted); }
+.code-del:hover { color: #fff !important; background: var(--red-dim) !important; }
+
+/* ── видимость записей памяти ── */
+.mem-scope { font-size: 11px; padding: 0 6px; border-radius: 4px; border: 1px solid var(--border-2); color: var(--muted); }
+.mem-scope.all { color: #86efac; border-color: #166534; }
+@media (max-width: 720px) {
+  .code-item { gap: 6px; }
+  .code-date { display: none; }
+}

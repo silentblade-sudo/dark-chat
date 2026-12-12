@@ -40,9 +40,13 @@ def _stems(text: str) -> set[str]:
     return out
 
 
-def select_memory(query_texts: Iterable[str], limit: int | None = None) -> list[dict[str, Any]]:
+def select_memory(query_texts: Iterable[str], limit: int | None = None,
+                  include_private: bool = True) -> list[dict[str, Any]]:
+    """include_private=False — только записи «для всех» (scope=all): так память видна друзьям и гостям."""
     limit = limit or config.MEMORY_LIMIT
     items = db.list_memory(active_only=True)
+    if not include_private:
+        items = [i for i in items if i.get("scope") == "all"]
     if not items:
         return []
 
@@ -65,9 +69,19 @@ def select_memory(query_texts: Iterable[str], limit: int | None = None) -> list[
     return pinned + [s[2] for s in scored[:free_slots]]
 
 
-def format_memory_block(items: list[dict[str, Any]]) -> str:
+def format_memory_block(items: list[dict[str, Any]], audience: str = "owner") -> str:
     if not items:
         return ""
+    if audience != "owner":
+        lines = [
+            "## Долгая память (общие сведения и досье, открытые для этого собеседника)",
+            "Здесь могут быть записи о текущем собеседнике и о людях из окружения Командира. "
+            "Опирайся на них, когда это к месту; на приветствия и короткие реплики не вываливай их целиком.",
+        ]
+        for item in items:
+            label = CATEGORY_LABELS.get(item["category"], item["category"])
+            lines.append(f"- [{label}] {item['content']}")
+        return "\n".join(lines)
     lines = [
         "## Долгая память (сохранено пользователем между чатами)",
         "Фоновые сведения о пользователе: кто он, цели, принципы, правила. "

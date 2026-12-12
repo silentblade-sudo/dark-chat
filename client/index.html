@@ -48,7 +48,10 @@
         <button class="tool-btn" id="selectChatsBtn" title="Отметить чаты галочками и экспортировать только их">☑ Выбрать</button>
         <button class="tool-btn" id="importBtn" title="Загрузить чаты из сохранённого JSON-архива">⇧ Импорт</button>
         <input type="file" id="importInput" accept=".json,application/json" hidden />
-        <label class="tool-check" title="Добавить в экспорт записи «Долгой памяти»">
+        <label class="tool-check owner-only" title="Показать в списке и чаты друзей и гостей">
+          <input type="checkbox" id="showAllChats" /> <span>все</span>
+        </label>
+        <label class="tool-check owner-only" title="Добавить в экспорт записи «Долгой памяти»">
           <input type="checkbox" id="exportMemory" /> <span>+ память</span>
         </label>
       </div>
@@ -67,10 +70,21 @@
       <div class="session-list" id="sessionList"></div>
 
       <div class="sidebar-footer">
+        <div class="profile hidden" id="profileBox">
+          <div class="profile-avatar" id="profileAvatar">D</div>
+          <div class="profile-info">
+            <div class="profile-name" id="profileName"></div>
+            <span class="role-badge" id="profileRole"></span>
+          </div>
+          <button class="tool-btn profile-logout" id="logoutBtn" title="Выйти и войти под другим кодом">⎋ Выйти</button>
+        </div>
+        <button class="btn btn-ghost btn-block owner-only hidden" id="openAccessBtn">
+          <span class="ico">🔑</span> Доступ и коды
+        </button>
         <button class="btn btn-ghost btn-block" id="openMemoryBtn">
           <span class="ico">⛧</span> Долгая память <span class="pill" id="memoryCount">0</span>
         </button>
-        <button class="btn btn-ghost btn-block" id="openPresetsBtn">
+        <button class="btn btn-ghost btn-block owner-only" id="openPresetsBtn">
           <span class="ico">⚙</span> Пресеты и промпт
         </button>
         <div class="status-line" id="statusLine">
@@ -96,7 +110,7 @@
             <span>Режим</span>
             <select id="presetSelect"></select>
           </label>
-          <button class="icon-btn" id="editPresetBtn" title="Редактировать системный промпт">✎</button>
+          <button class="icon-btn" id="editPresetBtn" data-owner-only title="Редактировать системный промпт">✎</button>
           <label class="toggle" title="Подмешивать долгую память в контекст">
             <input type="checkbox" id="useMemory" checked />
             <span class="toggle-track"><span class="toggle-thumb"></span></span>
@@ -197,7 +211,7 @@
           </div>
           <div class="memory-list" id="memoryList"></div>
         </div>
-        <form class="memory-form" id="memoryForm" autocomplete="off">
+        <form class="memory-form owner-only" id="memoryForm" autocomplete="off">
           <h3 id="memFormTitle">Новая запись</h3>
           <label class="field">
             <span>Категория</span>
@@ -210,6 +224,13 @@
           <label class="field">
             <span>Приоритет: <b id="memPriorityVal">5</b></span>
             <input type="range" id="memPriority" min="1" max="10" value="5" />
+          </label>
+          <label class="field">
+            <span>Кому видна запись</span>
+            <select id="memScope">
+              <option value="owner_only">🔒 Только для Командира</option>
+              <option value="all">👁 Для всех · досье</option>
+            </select>
           </label>
           <label class="check">
             <input type="checkbox" id="memPinned" />
@@ -224,6 +245,31 @@
             <button type="submit" class="btn btn-primary" id="memSave">Сохранить</button>
           </div>
         </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- ═══════════ Модалка: доступ и коды (только Командир) ═══════════ -->
+  <div class="modal hidden" id="accessModal" role="dialog" aria-modal="true" aria-labelledby="accessModalTitle">
+    <div class="modal-card modal-lg">
+      <div class="modal-head">
+        <h2 id="accessModalTitle">🔑 Доступ и коды</h2>
+        <button class="icon-btn" data-close>✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="muted access-help">Именной код — для «своих»: DARK сразу знает, кто пришёл, и видит его досье из памяти
+          (записи «Для всех»). Гостевой код — один на всех: при входе гость называет имя. Друзья и гости видят только
+          свои чаты; права Командира есть только у кода ACCESS_CODE.</p>
+        <form class="code-form" id="codeForm" autocomplete="off">
+          <select id="codeRole" aria-label="Тип кода">
+            <option value="friend">Свой · именной</option>
+            <option value="guest">Гостевой · общий</option>
+          </select>
+          <input type="text" id="codeName" maxlength="40" placeholder="Имя друга, например Лиора" aria-label="Имя" />
+          <input type="text" id="codeValue" maxlength="64" placeholder="Код (пусто — сгенерировать)" aria-label="Код" />
+          <button type="submit" class="btn btn-primary">＋ Создать</button>
+        </form>
+        <div class="code-list" id="codeList"></div>
       </div>
     </div>
   </div>

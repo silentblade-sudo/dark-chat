@@ -34,11 +34,14 @@ log = logging.getLogger("dark_chat.firebase")
 
 DEFAULT_TITLE = "Новый чат"
 SESSION_FIELDS = {"id": None, "title": DEFAULT_TITLE, "model": None, "preset_id": None, "chat_summary": "",
-                  "summary_upto": 0, "created_at": None, "updated_at": None}
+                  "summary_upto": 0, "owner_user_id": "owner", "owner_user_name": "",  # старые чаты — Командира
+                  "created_at": None, "updated_at": None}
 MESSAGE_FIELDS = {"id": None, "session_id": None, "role": None, "content": "", "kind": "chat", "model": None,
                   "attachments": "", "created_at": None}
 MEMORY_FIELDS = {"id": None, "category": "fact", "content": "", "priority": 5, "pinned": False,
-                 "is_active": True, "source_message_id": None, "created_at": None, "updated_at": None}
+                 "is_active": True, "source_message_id": None, "scope": "owner_only",  # старые записи — личные
+                 "created_at": None, "updated_at": None}
+CODE_FIELDS = {"code": None, "user_id": None, "user_name": "", "role": "guest", "created_at": None}
 PRESET_FIELDS = {"id": None, "slug": None, "name": "", "system_prompt": "", "temperature": 0.7, "top_p": 0.9,
                  "is_default": False, "is_builtin": False, "created_at": None, "updated_at": None}
 
@@ -365,11 +368,13 @@ def get_session(session_id: str) -> Optional[dict[str, Any]]:
 
 
 def create_session(title: Optional[str] = None, model: Optional[str] = None,
-                   preset_id: Optional[int] = None) -> dict[str, Any]:
+                   preset_id: Optional[int] = None, owner_user_id: str = "owner",
+                   owner_user_name: str = "") -> dict[str, Any]:
     sid = uuid.uuid4().hex
     ts = now()
     chat = {**SESSION_FIELDS, "id": sid, "title": (title or DEFAULT_TITLE).strip() or DEFAULT_TITLE,
-            "model": model, "preset_id": preset_id, "created_at": ts, "updated_at": ts, "message_count": 0}
+            "model": model, "preset_id": preset_id, "owner_user_id": owner_user_id or "owner",
+            "owner_user_name": owner_user_name or "", "created_at": ts, "updated_at": ts, "message_count": 0}
     _fb().put(f"chats/{sid}", chat)
     return get_session(sid)  # type: ignore[return-value]
 
@@ -502,6 +507,7 @@ def import_chat(chat: dict[str, Any], messages: list[dict[str, Any]]) -> dict[st
     updates[f"chats/{sid}"] = {
         **SESSION_FIELDS, "id": sid, "title": (str(chat.get("title") or DEFAULT_TITLE).strip()[:200] or DEFAULT_TITLE),
         "model": chat.get("model"), "preset_id": chat.get("preset_id"),
+        "owner_user_id": chat.get("owner_user_id") or "owner", "owner_user_name": chat.get("owner_user_name") or "",
         "chat_summary": (chat.get("chat_summary") or "") if upto else "", "summary_upto": upto,
         "created_at": chat.get("created_at") or ts, "updated_at": chat.get("updated_at") or ts,
         "message_count": len(messages)}
@@ -538,19 +544,22 @@ def get_memory(item_id: int) -> Optional[dict[str, Any]]:
 
 
 def create_memory(category: str, content: str, priority: int = 5, pinned: bool = False,
-                  is_active: bool = True, source_message_id: Optional[int] = None) -> dict[str, Any]:
+                  is_active: bool = True, source_message_id: Optional[int] = None,
+                  scope: str = "owner_only") -> dict[str, Any]:
     fb = _fb()
     ts = now()
     item = {"id": fb.next_id("memory"), "category": category, "content": content.strip(), "priority": priority,
             "pinned": bool(pinned), "is_active": bool(is_active), "source_message_id": source_message_id,
-            "created_at": ts, "updated_at": ts}
+            "scope": scope if scope in ("all", "owner_only") else "owner_only", "created_at": ts, "updated_at": ts}
     fb.put(f"memory/{_ikey(item['id'])}", item)
     return get_memory(item["id"])  # type: ignore[return-value]
 
 
 def update_memory(item_id: int, fields: dict[str, Any]) -> Optional[dict[str, Any]]:
-    allowed = {"category", "content", "priority", "pinned", "is_active"}
+    allowed = {"category", "content", "priority", "pinned", "is_active", "scope"}
     data = {k: v for k, v in fields.items() if k in allowed and v is not None}
+    if data.get("scope") not in (None, "all", "owner_only"):
+        data.pop("scope")
     for k in ("pinned", "is_active"):
         if k in data:
             data[k] = bool(data[k])
@@ -571,6 +580,40 @@ def delete_memory(item_id: int) -> bool:
     return True
 
 
+# ───────────────────────── коды доступа (/access_codes/{code}) ─────────────────────────
+
+def list_access_codes() -> list[dict[str, Any]]:
+    items = [_fill(v, CODE_FIELDS) for v in _dict(_fb().get("access_codes")).values()]
+    return sorted([c for c in items if c], key=lambda c: (c["created_at"] or "", c["code"] or ""))
+
+
+def get_access_code(code: str) -> Optional[dict[str, Any]]:
+    if not code or any(ch in code for ch in "./#$[]"):
+        return None
+    return _fill(_fb().get(f"access_codes/{code}"), CODE_FIELDS)
+
+
+def create_access_code(code: str, user_id: str, user_name: str, role: str) -> dict[str, Any]:
+    fb = _fb()
+    # условная запись (if-match по ETag пустого узла): два одинаковых кода не создадутся
+    r = fb.request("GET", f"access_codes/{code}", headers={"X-Firebase-ETag": "true"})
+    if r.json() is not None:
+        raise sqlite3.IntegrityError("UNIQUE constraint failed: access_codes.code")
+    item = {"code": code, "user_id": user_id, "user_name": user_name, "role": role, "created_at": now()}
+    w = fb.request("PUT", f"access_codes/{code}", body=item, headers={"if-match": r.headers.get("ETag", "")},
+                   ok_statuses=(412,))
+    if w.status_code == 412:
+        raise sqlite3.IntegrityError("UNIQUE constraint failed: access_codes.code")
+    return item
+
+
+def delete_access_code(code: str) -> bool:
+    if get_access_code(code) is None:
+        return False
+    _fb().delete(f"access_codes/{code}")
+    return True
+
+
 # функции, которыми db.py подменяет SQLite-версии при заданном FIREBASE_DB_URL
 PUBLIC = [
     "init_db", "list_presets", "get_preset", "get_default_preset", "create_preset", "update_preset",
@@ -578,4 +621,5 @@ PUBLIC = [
     "delete_session", "add_message", "get_messages", "get_recent_messages", "get_messages_after",
     "get_first_user_message", "set_session_summary", "get_message", "delete_message", "import_chat",
     "list_memory", "get_memory", "create_memory", "update_memory", "delete_memory",
+    "list_access_codes", "get_access_code", "create_access_code", "delete_access_code",
 ]

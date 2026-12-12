@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import hmac
 import json
 import logging
 import mimetypes
@@ -13,7 +12,7 @@ from datetime import datetime
 from collections import OrderedDict
 import sqlite3
 from contextlib import asynccontextmanager
-from typing import Any, AsyncIterator, Optional
+from typing import Literal, Any, AsyncIterator, Optional
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -22,13 +21,13 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import attachments as att_mod, config, db, llm
+from . import attachments as att_mod, auth, config, db, llm
 from .attachments import Attachment, AttachmentError
 from .memory import CATEGORY_LABELS, format_memory_block, select_memory
 from .speech import clean_for_speech
 from .prompts import (ANALYSIS_INSTRUCTIONS, CASUAL_INSTRUCTIONS, CHAT_SUMMARY_HEADER, CLASSIFY_SYSTEM,
                       COMPACT_SYSTEM, CONFLICT_INSTRUCTIONS, CORE_RULES, GEMINI_RULES, STYLE_REMINDER, SUMMARIZE_SYSTEM,
-                      build_analysis_message, looks_like_conversation)
+                      build_analysis_message, interlocutor_block, looks_like_conversation)
 
 log = logging.getLogger("dark_chat")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
@@ -47,8 +46,10 @@ async def lifespan(_: FastAPI):
 app = FastAPI(title="DARK чат", version="1.0.0", lifespan=lifespan)
 
 class AccessCodeGuard:
-    """Если задан ACCESS_CODE, все /api/... (кроме /api/auth/status) требуют заголовок X-Access-Code.
-    Подбор кода тормозится: после 8 неверных попыток с одного IP за 10 минут — пауза 10 минут."""
+    """Определяет, кто пишет: Командир (ACCESS_CODE), «свой» (именной код) или гость (гостевой код + имя).
+    Без ACCESS_CODE вход свободный и каждый запрос — от Командира (локальный режим, как раньше).
+    Все /api/... (кроме /api/auth/status) требуют кода. Подбор тормозится: после 8 неверных
+    попыток с одного IP за 10 минут — пауза 10 минут."""
 
     PUBLIC = {"/api/auth/status"}
     WINDOW, MAX_FAILS = 600.0, 8
@@ -74,38 +75,33 @@ class AccessCodeGuard:
         self.fails.setdefault(ip, []).append(time.monotonic())
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
-        if (scope["type"] != "http" or not config.ACCESS_CODE or scope.get("method") == "OPTIONS"
-                or not scope["path"].startswith("/api/") or scope["path"] in self.PUBLIC):
+        if scope["type"] != "http" or scope.get("method") == "OPTIONS" or not scope["path"].startswith("/api/"):
             return await self.app(scope, receive, send)
+        if not config.ACCESS_CODE or scope["path"] in self.PUBLIC:
+            token = auth.CURRENT_USER.set(auth.owner_user() if not config.ACCESS_CODE else auth.ANONYMOUS)
+            try:
+                return await self.app(scope, receive, send)
+            finally:
+                auth.CURRENT_USER.reset(token)
         ip = self._client_ip(scope)
         if self.blocked(ip):
             resp = JSONResponse({"detail": "Слишком много неверных попыток ввода кода. Подожди 10 минут."},
                                 status_code=429)
             return await resp(scope, receive, send)
-        code = access_code_from_headers(scope.get("headers") or [])
-        if code is None or not check_access_code(code):
-            if code:
+        code, name = auth.headers_of(scope.get("headers") or [])
+        user, status = auth.resolve(code, name)
+        if user is None:
+            if status == "bad_code":
                 self.record_fail(ip)
-            resp = JSONResponse({"detail": "Нужен код доступа", "auth_required": True}, status_code=401)
-            return await resp(scope, receive, send)
-        return await self.app(scope, receive, send)
-
-
-def access_code_from_headers(headers: list[tuple[bytes, bytes]]) -> Optional[str]:
-    for k, v in headers:
-        if k == b"x-access-code":
-            return v.decode("utf-8", errors="replace").strip()
-        if k == b"authorization":
-            val = v.decode("utf-8", errors="replace")
-            if val.lower().startswith("bearer "):
-                return val[7:].strip()
-    return None
-
-
-def check_access_code(code: str) -> bool:
-    # сравнение за постоянное время — по скорости ответа код не подобрать
-    return hmac.compare_digest(hashlib.sha256(code.encode()).digest(),
-                               hashlib.sha256(config.ACCESS_CODE.encode()).digest())
+            body = ({"detail": "Назови себя, чтобы войти по гостевому коду", "auth_required": True,
+                     "require_name": True} if status == "need_name"
+                    else {"detail": "Нужен код доступа", "auth_required": True})
+            return await JSONResponse(body, status_code=401)(scope, receive, send)
+        token = auth.CURRENT_USER.set(user)  # видно эндпоинтам и сборке промпта (в т.ч. внутри SSE-стрима)
+        try:
+            return await self.app(scope, receive, send)
+        finally:
+            auth.CURRENT_USER.reset(token)
 
 
 app.add_middleware(AccessCodeGuard)
@@ -157,6 +153,8 @@ class MemoryIn(BaseModel):
     pinned: bool = False
     is_active: bool = True
     source_message_id: Optional[int] = None
+    # all — общая память и досье (видно DARK со всеми); owner_only — личное Командира
+    scope: Literal["all", "owner_only"] = "owner_only"
 
 
 class MemoryUpdate(BaseModel):
@@ -165,6 +163,13 @@ class MemoryUpdate(BaseModel):
     priority: Optional[int] = Field(None, ge=1, le=10)
     pinned: Optional[bool] = None
     is_active: Optional[bool] = None
+    scope: Optional[Literal["all", "owner_only"]] = None
+
+
+class AccessCodeIn(BaseModel):
+    user_name: str = Field("", max_length=40)
+    role: Literal["friend", "guest"] = "friend"
+    code: Optional[str] = Field(None, max_length=64)  # пусто — сгенерировать
 
 
 class ChatRequest(BaseModel):
@@ -198,16 +203,22 @@ def _check_category(category: Optional[str]) -> None:
 
 @app.get("/api/auth/status")
 async def auth_status(request: Request) -> dict[str, Any]:
-    """Публичный: нужен ли код и подходит ли переданный (для окна входа в интерфейсе)."""
+    """Публичный: нужен ли код, подходит ли переданный и кто под ним входит."""
     if not config.ACCESS_CODE:
-        return {"required": False, "ok": True}
-    code = access_code_from_headers(request.scope.get("headers") or [])
-    ok = bool(code) and check_access_code(code)
-    if code and not ok:
+        user = auth.owner_user()
+        return {"required": False, "ok": True, "authenticated": True, "require_name": False, **user,
+                "role_label": auth.ROLE_LABELS["owner"]}
+    code, name = auth.headers_of(request.scope.get("headers") or [])
+    user, status = auth.resolve(code, name)
+    if status == "bad_code":
         _guard_instance_fail(request)
         if _guard_blocked(request):
             raise HTTPException(429, "Слишком много неверных попыток ввода кода. Подожди 10 минут.")
-    return {"required": True, "ok": ok}
+    if user is None:
+        return {"required": True, "ok": False, "authenticated": False, "require_name": status == "need_name",
+                "role": None, "user_id": None, "user_name": None}
+    return {"required": True, "ok": True, "authenticated": True, "require_name": False, **user,
+            "role_label": auth.ROLE_LABELS[user["role"]]}
 
 
 _status_fails: dict[str, list[float]] = {}
@@ -361,30 +372,112 @@ async def memory_categories() -> dict[str, str]:
     return CATEGORY_LABELS
 
 
+# ───────────────────────── права доступа ─────────────────────────
+
+def _require_owner() -> None:
+    if not auth.is_owner():
+        raise HTTPException(403, "Это доступно только Командиру")
+
+
+def _can_see(session: Optional[dict[str, Any]]) -> bool:
+    if session is None:
+        return False
+    return auth.is_owner() or (session.get("owner_user_id") or "owner") == auth.current_user()["user_id"]
+
+
+def _session_or_404(session_id: str) -> dict[str, Any]:
+    session = db.get_session(session_id)
+    if not _can_see(session):
+        raise HTTPException(404, "Сессия не найдена")  # чужой чат — как будто его нет
+    return session  # type: ignore[return-value]
+
+
+def _with_owner(session: dict[str, Any]) -> dict[str, Any]:
+    if (session.get("owner_user_id") or "owner") == "owner" and not session.get("owner_user_name"):
+        return {**session, "owner_user_id": "owner", "owner_user_name": config.OWNER_NAME}
+    return session
+
+
+def _owner_fields() -> dict[str, str]:
+    user = auth.current_user()
+    return {"owner_user_id": user["user_id"], "owner_user_name": user["user_name"]}
+
+
+# ───────────────────────── доступ и коды (только Командир) ─────────────────────────
+
+@app.get("/api/admin/codes")
+async def admin_codes_list() -> list[dict[str, Any]]:
+    _require_owner()
+    return db.list_access_codes()
+
+
+@app.post("/api/admin/codes", status_code=201)
+async def admin_codes_create(body: AccessCodeIn) -> dict[str, Any]:
+    _require_owner()
+    if not config.ACCESS_CODE:
+        raise HTTPException(400, "Сначала задай ACCESS_CODE Командира — без него вход свободный и коды не нужны")
+    name = auth.clean_name(body.user_name)
+    if body.role == "friend" and not name:
+        raise HTTPException(422, "Для именного кода нужно имя друга")
+    code = (body.code or "").strip() or auth.new_code(name if body.role == "friend" else "GUEST")
+    if not auth.CODE_RE.match(code):
+        raise HTTPException(422, "Код: 4–64 символа — латиница, цифры, «-» и «_»")
+    if code == config.ACCESS_CODE:
+        raise HTTPException(422, "Этот код уже занят Командиром")
+    user_id = "guest"
+    if body.role == "friend":
+        # новый код для того же друга сохраняет его чаты: берём прежний user_id
+        same = next((c for c in db.list_access_codes()
+                     if c["role"] == "friend" and c["user_name"].casefold() == name.casefold()), None)
+        user_id = same["user_id"] if same else auth.new_user_id()
+    try:
+        item = db.create_access_code(code, user_id, name or "Гость", body.role)
+    except sqlite3.IntegrityError:
+        raise HTTPException(409, "Такой код уже существует")
+    auth.invalidate_cache()
+    return item
+
+
+@app.delete("/api/admin/codes/{code}")
+async def admin_codes_delete(code: str) -> dict[str, bool]:
+    _require_owner()
+    if not db.delete_access_code(code):
+        raise HTTPException(404, "Код не найден")
+    auth.invalidate_cache()
+    return {"ok": True}
+
+
 # ───────────────────────── сессии ─────────────────────────
 
 @app.get("/api/sessions")
-async def sessions_list() -> list[dict[str, Any]]:
-    return db.list_sessions()
+@app.get("/api/chats")
+async def sessions_list(all_users: bool = Query(False, alias="all")) -> list[dict[str, Any]]:
+    """Свои чаты. Командир с ?all=true видит и ветки друзей и гостей."""
+    me = auth.current_user()["user_id"]
+    out = []
+    for s in db.list_sessions():
+        owner_id = s.get("owner_user_id") or "owner"
+        if owner_id == me or (all_users and auth.is_owner()):
+            out.append(_with_owner(s))
+    return out
 
 
 @app.post("/api/sessions", status_code=201)
 async def sessions_create(body: SessionCreate) -> dict[str, Any]:
     if body.preset_id is not None and not db.get_preset(body.preset_id):
         raise HTTPException(404, "Пресет не найден")
-    return db.create_session(body.title, body.model, body.preset_id)
+    return db.create_session(body.title, body.model, body.preset_id, **_owner_fields())
 
 
 @app.get("/api/sessions/{session_id}")
 async def sessions_get(session_id: str) -> dict[str, Any]:
-    session = db.get_session(session_id)
-    if not session:
-        raise HTTPException(404, "Сессия не найдена")
-    return {**session, "messages": db.get_messages(session_id)}
+    session = _session_or_404(session_id)
+    return {**_with_owner(session), "messages": db.get_messages(session_id)}
 
 
 @app.patch("/api/sessions/{session_id}")
 async def sessions_update(session_id: str, body: SessionUpdate) -> dict[str, Any]:
+    _session_or_404(session_id)
     if body.preset_id is not None and not db.get_preset(body.preset_id):
         raise HTTPException(404, "Пресет не найден")
     session = db.update_session(session_id, body.model_dump(exclude_unset=True))
@@ -395,6 +488,7 @@ async def sessions_update(session_id: str, body: SessionUpdate) -> dict[str, Any
 
 @app.delete("/api/sessions/{session_id}")
 async def sessions_delete(session_id: str) -> dict[str, bool]:
+    _session_or_404(session_id)
     if not db.delete_session(session_id):
         raise HTTPException(404, "Сессия не найдена")
     return {"ok": True}
@@ -402,6 +496,9 @@ async def sessions_delete(session_id: str) -> dict[str, bool]:
 
 @app.delete("/api/messages/{message_id}")
 async def messages_delete(message_id: int) -> dict[str, bool]:
+    msg = db.get_message(message_id)
+    if msg is None or not _can_see(db.get_session(msg["session_id"])):
+        raise HTTPException(404, "Сообщение не найдено")
     if not db.delete_message(message_id):
         raise HTTPException(404, "Сообщение не найдено")
     return {"ok": True}
@@ -416,6 +513,7 @@ async def presets_list() -> list[dict[str, Any]]:
 
 @app.post("/api/presets", status_code=201)
 async def presets_create(body: PresetIn) -> dict[str, Any]:
+    _require_owner()
     try:
         return db.create_preset(body.name, body.system_prompt, body.temperature, body.top_p, body.is_default)
     except sqlite3.IntegrityError:
@@ -424,6 +522,7 @@ async def presets_create(body: PresetIn) -> dict[str, Any]:
 
 @app.put("/api/presets/{preset_id}")
 async def presets_update(preset_id: int, body: PresetUpdate) -> dict[str, Any]:
+    _require_owner()
     try:
         preset = db.update_preset(preset_id, body.model_dump(exclude_unset=True))
     except sqlite3.IntegrityError:
@@ -435,6 +534,7 @@ async def presets_update(preset_id: int, body: PresetUpdate) -> dict[str, Any]:
 
 @app.post("/api/presets/{preset_id}/reset")
 async def presets_reset(preset_id: int) -> dict[str, Any]:
+    _require_owner()
     preset = db.reset_preset(preset_id)
     if not preset:
         raise HTTPException(400, "Сбросить можно только встроенный пресет")
@@ -443,6 +543,7 @@ async def presets_reset(preset_id: int) -> dict[str, Any]:
 
 @app.delete("/api/presets/{preset_id}")
 async def presets_delete(preset_id: int) -> dict[str, bool]:
+    _require_owner()
     try:
         ok = db.delete_preset(preset_id)
     except ValueError as e:
@@ -460,18 +561,23 @@ async def memory_list(
     category: Optional[str] = Query(None),
     active_only: bool = Query(False),
 ) -> list[dict[str, Any]]:
-    return db.list_memory(q=q or None, category=category or None, active_only=active_only)
+    items = db.list_memory(q=q or None, category=category or None, active_only=active_only)
+    if not auth.is_owner():  # личные записи Командира друзьям и гостям не показываем
+        items = [i for i in items if i.get("scope") == "all"]
+    return items
 
 
 @app.post("/api/memory", status_code=201)
 async def memory_create(body: MemoryIn) -> dict[str, Any]:
+    _require_owner()
     _check_category(body.category)
     return db.create_memory(body.category, body.content, body.priority, body.pinned,
-                            body.is_active, body.source_message_id)
+                            body.is_active, body.source_message_id, scope=body.scope)
 
 
 @app.post("/api/memory/from-message/{message_id}", status_code=201)
 async def memory_from_message(message_id: int, category: str = "note") -> dict[str, Any]:
+    _require_owner()
     _check_category(category)
     msg = db.get_message(message_id)
     if not msg:
@@ -481,6 +587,7 @@ async def memory_from_message(message_id: int, category: str = "note") -> dict[s
 
 @app.put("/api/memory/{item_id}")
 async def memory_update(item_id: int, body: MemoryUpdate) -> dict[str, Any]:
+    _require_owner()
     _check_category(body.category)
     item = db.update_memory(item_id, body.model_dump(exclude_unset=True))
     if not item:
@@ -490,6 +597,7 @@ async def memory_update(item_id: int, body: MemoryUpdate) -> dict[str, Any]:
 
 @app.delete("/api/memory/{item_id}")
 async def memory_delete(item_id: int) -> dict[str, bool]:
+    _require_owner()
     if not db.delete_memory(item_id):
         raise HTTPException(404, "Запись не найдена")
     return {"ok": True}
@@ -498,8 +606,9 @@ async def memory_delete(item_id: int) -> dict[str, bool]:
 @app.get("/api/memory/preview")
 async def memory_preview(q: str = "") -> dict[str, Any]:
     """Что именно попадёт в системный контекст для запроса q."""
-    items = select_memory([q])
-    return {"count": len(items), "block": format_memory_block(items)}
+    owner = auth.is_owner()
+    items = select_memory([q], include_private=owner)
+    return {"count": len(items), "block": format_memory_block(items, "owner" if owner else "guest")}
 
 
 # ───────────────────────── чат и разбор ─────────────────────────
@@ -513,9 +622,7 @@ def _resolve_context(session_id: Optional[str], model: Optional[str], preset_id:
     """Возвращает (сессия, пресет, модель); создаёт сессию при необходимости."""
     session = None
     if session_id and not force_new:
-        session = db.get_session(session_id)
-        if not session:
-            raise HTTPException(404, "Сессия не найдена")
+        session = _session_or_404(session_id)
 
     preset = None
     for pid in (preset_id, session["preset_id"] if session else None):
@@ -534,7 +641,7 @@ def _resolve_context(session_id: Optional[str], model: Optional[str], preset_id:
         chosen_model = llm.default_model()
 
     if session is None:
-        session = db.create_session(model=chosen_model, preset_id=preset["id"])
+        session = db.create_session(model=chosen_model, preset_id=preset["id"], **_owner_fields())
     elif session["model"] != chosen_model or session["preset_id"] != preset["id"]:
         session = db.update_session(session["id"], {"model": chosen_model, "preset_id": preset["id"]}) or session
     return session, preset, chosen_model
@@ -548,15 +655,20 @@ def _make_title(text: str) -> str:
 def _build_system(preset: dict[str, Any], query_texts: list[str], use_memory: bool,
                   extra: Optional[str], chat_context: Optional[str] = None,
                   model: Optional[str] = None) -> tuple[str, int]:
-    parts = [preset["system_prompt"].strip(), CORE_RULES.strip()]
+    user = auth.current_user()
+    owner = auth.is_owner(user)
+    # кто сейчас пишет и протокол лояльности — сразу после базовых правил DARK
+    parts = [preset["system_prompt"].strip(), CORE_RULES.strip(), interlocutor_block(user, config.OWNER_NAME)]
     if chat_context:
         # сводка начала чата меняется редко — ставим её до переменной части (память/инструкции)
         parts.append(chat_context.strip())
     mem_count = 0
     if use_memory:
-        items = select_memory(query_texts)
+        # имя собеседника тоже запрос: досье на него поднимется из памяти
+        queries = list(query_texts) + ([user["user_name"]] if not owner and user.get("user_name") else [])
+        items = select_memory(queries, include_private=owner)  # личное Командира — только Командиру
         mem_count = len(items)
-        block = format_memory_block(items)
+        block = format_memory_block(items, "owner" if owner else "guest")
         if block:
             parts.append(block)
     if extra:
@@ -1001,7 +1113,9 @@ class ImportRequest(BaseModel):
 
 
 def _export_payload(chat_ids: Optional[list[str]], include_memory: bool) -> dict[str, Any]:
-    sessions = db.list_sessions()
+    sessions = [s for s in db.list_sessions() if _can_see(s)]  # друг/гость — только свои чаты
+    if not auth.is_owner():
+        include_memory = False  # «Долгая память» Командира наружу не уходит
     if chat_ids is not None:
         wanted = set(chat_ids)
         sessions = [s for s in sessions if s["id"] in wanted]
@@ -1012,6 +1126,7 @@ def _export_payload(chat_ids: Optional[list[str]], include_memory: bool) -> dict
     for s in sessions:
         chats.append({
             "id": s["id"], "title": s["title"], "model": s["model"], "preset_id": s["preset_id"],
+            "owner_user_id": s.get("owner_user_id") or "owner", "owner_user_name": _with_owner(s)["owner_user_name"],
             "preset_name": presets.get(s["preset_id"]), "chat_summary": s.get("chat_summary") or "",
             "summary_upto": s.get("summary_upto") or 0, "created_at": s["created_at"], "updated_at": s["updated_at"],
             "messages": [{k: m.get(k) for k in MESSAGE_EXPORT_KEYS} for m in db.get_messages(s["id"])],
@@ -1061,11 +1176,13 @@ async def import_chats(body: ImportRequest) -> dict[str, Any]:
         # пресет ищем по имени (id в другой базе могут отличаться)
         pid = presets.get(c.get("preset_name")) or (c.get("preset_id") if c.get("preset_id") in preset_ids else None)
         chat = {**c, "preset_id": pid}
+        if not auth.is_owner():  # друг/гость импортирует только себе
+            chat.update(_owner_fields())
         new = db.import_chat(chat, msgs)
         imported.append({"id": new["id"], "title": new["title"]})
         messages_total += len(msgs)
     added_memory = skipped_memory = 0
-    if body.memory:
+    if body.memory and auth.is_owner():
         existing = {(m["category"], m["content"].strip()) for m in db.list_memory()}
         for m in body.memory:
             content = str(m.get("content") or "").strip() if isinstance(m, dict) else ""
@@ -1078,7 +1195,8 @@ async def import_chats(body: ImportRequest) -> dict[str, Any]:
             except (TypeError, ValueError):
                 priority = 5
             db.create_memory(category, content, priority=priority,
-                             pinned=bool(m.get("pinned")), is_active=m.get("is_active", True) is not False)
+                             pinned=bool(m.get("pinned")), is_active=m.get("is_active", True) is not False,
+                             scope="all" if m.get("scope") == "all" else "owner_only")
             existing.add((category, content))
             added_memory += 1
     return {"chats": imported, "imported_chats": len(imported), "imported_messages": messages_total,

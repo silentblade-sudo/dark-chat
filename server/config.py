@@ -85,6 +85,8 @@ GEMINI_THINKING_ANALYSIS: str = os.getenv("GEMINI_THINKING_ANALYSIS", "MEDIUM").
 CLOUD_MODE: bool = _bool("CLOUD_MODE", False)
 # Код доступа: если задан, все /api/... требуют заголовок X-Access-Code. Пусто — вход свободный
 ACCESS_CODE: str = os.getenv("ACCESS_CODE", "").strip()
+# ACCESS_CODE — код Командира (владельца). Коды друзей и гостей создаются в интерфейсе («Доступ и коды»).
+OWNER_NAME: str = os.getenv("OWNER_NAME", "Silent Blade").strip() or "Silent Blade"
 
 # ── Нейросетевая озвучка edge-tts (работает и на Linux-сервере, без Windows SAPI) ──
 # Единственный пресет «Ласковый аниме-голос». Базовый голос — мультиязычный женский: он читает русский

@@ -33,6 +33,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     preset_id  INTEGER REFERENCES presets(id) ON DELETE SET NULL,
     chat_summary TEXT NOT NULL DEFAULT '',
     summary_upto INTEGER NOT NULL DEFAULT 0,
+    owner_user_id   TEXT NOT NULL DEFAULT 'owner',
+    owner_user_name TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -57,10 +59,19 @@ CREATE TABLE IF NOT EXISTS memory_items (
     pinned            INTEGER NOT NULL DEFAULT 0,
     is_active         INTEGER NOT NULL DEFAULT 1,
     source_message_id INTEGER,
+    scope             TEXT NOT NULL DEFAULT 'owner_only',
     created_at        TEXT NOT NULL,
     updated_at        TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_memory_active ON memory_items(is_active, pinned, priority);
+
+CREATE TABLE IF NOT EXISTS access_codes (
+    code       TEXT PRIMARY KEY,
+    user_id    TEXT NOT NULL,
+    user_name  TEXT NOT NULL DEFAULT '',
+    role       TEXT NOT NULL CHECK (role IN ('friend', 'guest')),
+    created_at TEXT NOT NULL
+);
 """
 
 DEFAULT_TITLE = "Новый чат"
@@ -119,6 +130,7 @@ def init_db() -> None:
         conn.executescript(SCHEMA)
         _migrate_session_summary(conn)
         _migrate_message_attachments(conn)
+        _migrate_multiuser(conn)
         ts = now()
         for p in DEFAULT_PRESETS:
             exists = conn.execute("SELECT 1 FROM presets WHERE slug = ?", (p["slug"],)).fetchone()
@@ -159,6 +171,19 @@ def _migrate_message_attachments(conn: sqlite3.Connection) -> None:
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
     if "attachments" not in cols:
         conn.execute("ALTER TABLE messages ADD COLUMN attachments TEXT NOT NULL DEFAULT ''")
+
+
+def _migrate_multiuser(conn: sqlite3.Connection) -> None:
+    """Владелец чата и видимость памяти. Старые чаты — Командира (owner), старые записи памяти —
+    личные (owner_only): ничего приватного не утечёт к гостям, пока Командир сам не откроет запись."""
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
+    if "owner_user_id" not in cols:
+        conn.execute("ALTER TABLE sessions ADD COLUMN owner_user_id TEXT NOT NULL DEFAULT 'owner'")
+    if "owner_user_name" not in cols:
+        conn.execute("ALTER TABLE sessions ADD COLUMN owner_user_name TEXT NOT NULL DEFAULT ''")
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(memory_items)").fetchall()}
+    if "scope" not in cols:
+        conn.execute("ALTER TABLE memory_items ADD COLUMN scope TEXT NOT NULL DEFAULT 'owner_only'")
 
 
 def _prompt_hash(text: str) -> str:
@@ -312,13 +337,16 @@ def get_session(session_id: str) -> Optional[dict[str, Any]]:
 
 
 def create_session(title: Optional[str] = None, model: Optional[str] = None,
-                   preset_id: Optional[int] = None) -> dict[str, Any]:
+                   preset_id: Optional[int] = None, owner_user_id: str = "owner",
+                   owner_user_name: str = "") -> dict[str, Any]:
     sid = uuid.uuid4().hex
     ts = now()
     with get_conn() as conn:
         conn.execute(
-            "INSERT INTO sessions (id, title, model, preset_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (sid, (title or DEFAULT_TITLE).strip() or DEFAULT_TITLE, model, preset_id, ts, ts),
+            """INSERT INTO sessions (id, title, model, preset_id, owner_user_id, owner_user_name, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (sid, (title or DEFAULT_TITLE).strip() or DEFAULT_TITLE, model, preset_id,
+             owner_user_id or "owner", owner_user_name or "", ts, ts),
         )
     return get_session(sid)  # type: ignore[return-value]
 
@@ -450,22 +478,26 @@ def get_memory(item_id: int) -> Optional[dict[str, Any]]:
 
 
 def create_memory(category: str, content: str, priority: int = 5, pinned: bool = False,
-                  is_active: bool = True, source_message_id: Optional[int] = None) -> dict[str, Any]:
+                  is_active: bool = True, source_message_id: Optional[int] = None,
+                  scope: str = "owner_only") -> dict[str, Any]:
     ts = now()
     with get_conn() as conn:
         cur = conn.execute(
             """INSERT INTO memory_items (category, content, priority, pinned, is_active,
-                                         source_message_id, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            (category, content.strip(), priority, int(pinned), int(is_active), source_message_id, ts, ts),
+                                         source_message_id, scope, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (category, content.strip(), priority, int(pinned), int(is_active), source_message_id,
+             scope if scope in ("all", "owner_only") else "owner_only", ts, ts),
         )
         new_id = cur.lastrowid
     return get_memory(new_id)  # type: ignore[return-value]
 
 
 def update_memory(item_id: int, fields: dict[str, Any]) -> Optional[dict[str, Any]]:
-    allowed = {"category", "content", "priority", "pinned", "is_active"}
+    allowed = {"category", "content", "priority", "pinned", "is_active", "scope"}
     data = {k: v for k, v in fields.items() if k in allowed and v is not None}
+    if data.get("scope") not in (None, "all", "owner_only"):
+        data.pop("scope")
     for k in ("pinned", "is_active"):
         if k in data:
             data[k] = int(bool(data[k]))
@@ -499,10 +531,11 @@ def import_chat(chat: dict[str, Any], messages: list[dict[str, Any]]) -> dict[st
         if preset_id is not None and not conn.execute("SELECT 1 FROM presets WHERE id = ?", (preset_id,)).fetchone():
             preset_id = None
         conn.execute(
-            """INSERT INTO sessions (id, title, model, preset_id, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?)""",
+            """INSERT INTO sessions (id, title, model, preset_id, owner_user_id, owner_user_name, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
             (sid, str(chat.get("title") or DEFAULT_TITLE).strip()[:200] or DEFAULT_TITLE, chat.get("model"),
-             preset_id, chat.get("created_at") or ts, chat.get("updated_at") or ts),
+             preset_id, chat.get("owner_user_id") or "owner", chat.get("owner_user_name") or "",
+             chat.get("created_at") or ts, chat.get("updated_at") or ts),
         )
         for m in messages:
             att = m.get("attachments")
@@ -520,6 +553,31 @@ def import_chat(chat: dict[str, Any], messages: list[dict[str, Any]]) -> dict[st
             conn.execute("UPDATE sessions SET chat_summary = ?, summary_upto = ? WHERE id = ?",
                          (chat.get("chat_summary") or "", upto, sid))
     return get_session(sid)  # type: ignore[return-value]
+
+
+# ───────────────────────── коды доступа друзей и гостей ─────────────────────────
+
+def list_access_codes() -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        return _rows(conn.execute("SELECT * FROM access_codes ORDER BY created_at, code").fetchall())
+
+
+def get_access_code(code: str) -> Optional[dict[str, Any]]:
+    with get_conn() as conn:
+        return _row(conn.execute("SELECT * FROM access_codes WHERE code = ?", (code,)).fetchone())
+
+
+def create_access_code(code: str, user_id: str, user_name: str, role: str) -> dict[str, Any]:
+    """Бросает sqlite3.IntegrityError, если такой код уже есть."""
+    with get_conn() as conn:
+        conn.execute("INSERT INTO access_codes (code, user_id, user_name, role, created_at) VALUES (?, ?, ?, ?, ?)",
+                     (code, user_id, user_name, role, now()))
+    return get_access_code(code)  # type: ignore[return-value]
+
+
+def delete_access_code(code: str) -> bool:
+    with get_conn() as conn:
+        return conn.execute("DELETE FROM access_codes WHERE code = ?", (code,)).rowcount > 0
 
 
 # ───────────────────────── выбор хранилища ─────────────────────────

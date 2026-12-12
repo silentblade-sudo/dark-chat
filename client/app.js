@@ -13,6 +13,7 @@ const LS = {
   autoSpeak: 'dark.autoSpeak',
   lastSession: 'dark.lastSession',
   accessCode: 'dark.accessCode',
+  userName: 'dark.userName',
 };
 
 const state = {
@@ -56,7 +57,11 @@ const el = {
 /** Заголовок с кодом доступа (если сервер его требует и код уже введён). */
 function authHeaders(extra = {}) {
   const code = localStorage.getItem(LS.accessCode);
-  return code ? { ...extra, 'X-Access-Code': code } : { ...extra };
+  const name = localStorage.getItem(LS.userName);
+  const h = { ...extra };
+  if (code) h['X-Access-Code'] = code;
+  if (name) h['X-User-Name'] = encodeURIComponent(name); // имя гостя (заголовки — только латиница)
+  return h;
 }
 
 async function api(path, opts = {}, retried = false) {
@@ -202,24 +207,30 @@ window.alert = msg => { darkAlert('Внимание', String(msg ?? '')); };
 /* ─────────────────────── вход по коду доступа ─────────────────────── */
 
 let accessPromise = null;
+state.me = null;
 
-/** Проверяет код на сервере: true — подходит (или код не нужен). */
-async function checkAccess(code) {
-  const res = await fetch(API + '/api/auth/status', { headers: code ? { 'X-Access-Code': code } : {} });
+/** Статус входа с этим кодом (и именем гостя): {ok, require_name, role, user_name, …}. */
+async function fetchAuthStatus(code, name) {
+  const headers = {};
+  if (code) headers['X-Access-Code'] = code;
+  if (name) headers['X-User-Name'] = encodeURIComponent(name);
+  const res = await fetch(API + '/api/auth/status', { headers });
   if (res.status === 429) throw new Error((await res.json()).detail);
-  const j = await res.json();
-  return !j.required || j.ok;
+  return res.json();
 }
 
-/** Компактное тёмное окно ввода кода. Не закрывается, пока код не подойдёт. */
+/** Компактное тёмное окно входа: код, а для гостевого кода — ещё и имя. Не закрывается без входа. */
 function requireAccess(force = false) {
   if (accessPromise) return accessPromise;
   accessPromise = (async () => {
-    const saved = localStorage.getItem(LS.accessCode);
     if (!force) {
-      try { if (await checkAccess(saved)) return; } catch { /* покажем окно */ }
+      try {
+        const st = await fetchAuthStatus(localStorage.getItem(LS.accessCode), localStorage.getItem(LS.userName));
+        if (!st.required || st.ok) { applyProfile(st); return; }
+      } catch { /* покажем окно */ }
     } else {
       localStorage.removeItem(LS.accessCode);
+      localStorage.removeItem(LS.userName);
     }
     await new Promise(resolve => {
       const overlay = document.createElement('div');
@@ -230,37 +241,68 @@ function requireAccess(force = false) {
           <h3 id="accessTitle">DARK чат</h3>
           <p class="dlg-text">Введи код доступа</p>
           <input type="text" name="username" value="dark" autocomplete="username" hidden />
-          <input type="password" class="dlg-input" name="password" autocomplete="current-password"
+          <input type="password" class="dlg-input access-code" name="password" autocomplete="current-password"
                  placeholder="Код доступа" maxlength="200" required />
+          <div class="access-name-wrap" aria-hidden="true">
+            <label class="access-name-label" for="accessName">Как тебя зовут?</label>
+            <input type="text" class="dlg-input access-name" id="accessName" maxlength="40" autocomplete="nickname"
+                   placeholder="Имя" tabindex="-1" />
+          </div>
           <div class="access-error" aria-live="polite"></div>
           <button type="submit" class="btn btn-primary access-btn">Войти</button>
         </form>`;
       const form = $('form', overlay);
-      const input = $('.dlg-input', overlay);
+      const input = $('.access-code', overlay);
+      const nameWrap = $('.access-name-wrap', overlay);
+      const nameInput = $('.access-name', overlay);
       const err = $('.access-error', overlay);
       const btn = $('.access-btn', overlay);
-      const keepFocus = e => { if (!overlay.contains(e.target)) input.focus(); };
+      let needName = false;
+      const keepFocus = e => { if (!overlay.contains(e.target)) (needName ? nameInput : input).focus(); };
       document.addEventListener('focusin', keepFocus, true);
+      const showName = () => {
+        needName = true;
+        nameWrap.classList.add('show');
+        nameWrap.setAttribute('aria-hidden', 'false');
+        nameInput.tabIndex = 0;
+        nameInput.required = true;
+        setTimeout(() => nameInput.focus(), 220);
+      };
+      input.addEventListener('input', () => { // другой код — имя может уже не понадобиться
+        if (needName) { needName = false; nameWrap.classList.remove('show'); nameInput.required = false; nameInput.tabIndex = -1; }
+      });
       form.addEventListener('submit', async e => {
         e.preventDefault();
         const code = input.value.trim();
-        if (!code) return;
+        const name = needName ? nameInput.value.trim() : '';
+        if (!code || (needName && !name)) return;
         btn.disabled = true; err.textContent = '';
         try {
-          if (await checkAccess(code)) {
+          const st = await fetchAuthStatus(code, name);
+          if (!st.required || st.ok) {
             localStorage.setItem(LS.accessCode, code);
+            if (name) localStorage.setItem(LS.userName, name); else localStorage.removeItem(LS.userName);
             document.removeEventListener('focusin', keepFocus, true);
             overlay.remove();
+            applyProfile(st);
             resolve();
             return;
           }
-          err.textContent = 'Неверный код';
+          if (st.require_name) {
+            showName();
+            err.textContent = 'Гостевой код принят. Назови себя.';
+            err.classList.add('ok');
+          } else {
+            err.classList.remove('ok');
+            err.textContent = 'Неверный код';
+            input.select();
+            input.classList.add('shake'); setTimeout(() => input.classList.remove('shake'), 400);
+          }
         } catch (ex) {
+          err.classList.remove('ok');
           err.textContent = ex.message || 'Сервер недоступен';
         }
         btn.disabled = false;
-        input.select();
-        input.classList.add('shake'); setTimeout(() => input.classList.remove('shake'), 400);
       });
       document.body.appendChild(overlay);
       input.focus();
@@ -268,6 +310,103 @@ function requireAccess(force = false) {
   })().finally(() => { accessPromise = null; });
   return accessPromise;
 }
+
+/* ─────────────────────── профиль и роли ─────────────────────── */
+
+const ROLE_UI = { owner: 'Командир', friend: 'Свой', guest: 'Гость' };
+const isOwner = () => !state.me || state.me.role === 'owner';
+
+/** Запоминает, кто вошёл, и прячет то, что доступно только Командиру. */
+function applyProfile(st) {
+  state.me = st && st.role ? st : { role: 'owner', user_id: 'owner', user_name: 'Командир', required: false };
+  state.authRequired = !!(st && st.required);
+  const me = state.me;
+  document.body.classList.remove('role-owner', 'role-friend', 'role-guest', 'not-owner');
+  document.body.classList.add(`role-${me.role}`);
+  if (me.role !== 'owner') document.body.classList.add('not-owner');
+  const box = $('#profileBox');
+  box.classList.remove('hidden');
+  $('#profileAvatar').textContent = (me.user_name || '?').trim().charAt(0).toUpperCase() || '?';
+  $('#profileName').textContent = me.user_name || 'Без имени';
+  const badge = $('#profileRole');
+  badge.textContent = ROLE_UI[me.role] || me.role;
+  badge.className = `role-badge role-${me.role}`;
+  $('#logoutBtn').classList.toggle('hidden', !state.authRequired);
+  $('#openAccessBtn').classList.toggle('hidden', !(me.role === 'owner' && state.authRequired));
+}
+
+$('#logoutBtn').addEventListener('click', async () => {
+  const yes = await darkConfirm('Выйти?', 'Код доступа и имя будут забыты на этом устройстве. Чаты останутся на сервере.',
+    { okText: 'Выйти' });
+  if (!yes) return;
+  localStorage.removeItem(LS.accessCode);
+  localStorage.removeItem(LS.userName);
+  localStorage.removeItem(LS.lastSession);
+  location.reload();
+});
+
+/* ─────────────────────── доступ и коды (Командир) ─────────────────────── */
+
+async function loadCodes() {
+  const list = $('#codeList');
+  try {
+    const codes = await api('/api/admin/codes');
+    if (!codes.length) {
+      list.innerHTML = '<div class="empty">Кодов пока нет. Создай именной код для друга или общий гостевой.</div>';
+      return;
+    }
+    list.innerHTML = codes.map(c => `
+      <div class="code-item" data-code="${escapeHtml(c.code)}">
+        <span class="role-badge role-${c.role}">${c.role === 'friend' ? 'Свой' : 'Гость'}</span>
+        <span class="code-name">${escapeHtml(c.role === 'friend' ? c.user_name : 'общий · имя при входе')}</span>
+        <code class="code-value">${escapeHtml(c.code)}</code>
+        <span class="code-date">${c.created_at ? fmtTime(c.created_at) : ''}</span>
+        <button class="tool-btn" data-act="copy" title="Скопировать код">⧉</button>
+        <button class="tool-btn code-del" data-act="delete" title="Отозвать код">✕</button>
+      </div>`).join('');
+  } catch (err) {
+    list.innerHTML = `<div class="empty">${escapeHtml(err.message)}</div>`;
+  }
+}
+
+$('#openAccessBtn').addEventListener('click', () => { openModal('#accessModal'); closeSidebar(); loadCodes(); });
+$('#codeRole').addEventListener('change', e => {
+  const guest = e.target.value === 'guest';
+  $('#codeName').classList.toggle('hidden', guest);
+  $('#codeName').required = !guest;
+});
+$('#codeName').required = true;
+$('#codeForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  const role = $('#codeRole').value;
+  const body = { role, user_name: role === 'friend' ? $('#codeName').value.trim() : '', code: $('#codeValue').value.trim() || null };
+  try {
+    const c = await api('/api/admin/codes', { method: 'POST', body });
+    $('#codeName').value = ''; $('#codeValue').value = '';
+    await loadCodes();
+    await copyText(c.code);
+    toast(`Код ${c.code} создан и скопирован`, 'ok');
+  } catch (err) { toast(err.message, 'error'); }
+});
+$('#codeList').addEventListener('click', async e => {
+  const btn = e.target.closest('button[data-act]');
+  if (!btn) return;
+  const code = btn.closest('.code-item').dataset.code;
+  if (btn.dataset.act === 'copy') {
+    await copyText(code);
+    toast('Код скопирован', 'ok');
+    return;
+  }
+  const yes = await darkConfirm('Отозвать код?',
+    `Код «${code}» перестанет работать сразу. Чаты этого человека останутся — их видно Командиру по галочке «все».`,
+    { danger: true, okText: 'Отозвать' });
+  if (!yes) return;
+  try {
+    await api(`/api/admin/codes/${encodeURIComponent(code)}`, { method: 'DELETE' });
+    toast('Код отозван', 'ok');
+    loadCodes();
+  } catch (err) { toast(err.message, 'error'); }
+});
 
 /* ─────────────── озвучка: единственный «ласковый аниме-голос» (edge-tts через /api/tts) ─────────────── */
 
@@ -637,7 +776,8 @@ function renderPresetSelect(selected) {
 /* ─────────────────────── сессии ─────────────────────── */
 
 async function loadSessions() {
-  state.sessions = await api('/api/sessions');
+  const all = isOwner() && $('#showAllChats')?.checked;
+  state.sessions = await api(`/api/sessions${all ? '?all=true' : ''}`);
   renderSessions();
 }
 
@@ -658,6 +798,8 @@ function renderSessions() {
       <div class="session-item ${s.id === state.currentId ? 'active' : ''}${picked ? ' picked' : ''}" data-id="${s.id}" title="${escapeHtml(s.title)}">
         ${state.selectMode ? `<input type="checkbox" class="session-check" ${picked ? 'checked' : ''} aria-label="Выбрать чат «${escapeHtml(s.title)}»" />` : ''}
         <span class="session-title">${escapeHtml(s.title)}</span>
+        ${s.owner_user_id && state.me && s.owner_user_id !== state.me.user_id
+          ? `<span class="session-owner" title="Чат: ${escapeHtml(s.owner_user_name || '')}">${escapeHtml(s.owner_user_name || '?')}</span>` : ''}
         <span class="session-actions">
           <button class="ren" data-act="rename" title="Переименовать">✎</button>
           <button class="del" data-act="delete" title="Удалить">✕</button>
@@ -830,7 +972,7 @@ function appendMessage(msg, opts = {}) {
       <div class="msg-actions">
         ${isUser ? '' : '<button class="speak" title="Озвучить">▶ Озвучить</button>'}
         <button class="copy" title="Скопировать текст">⧉ Копировать</button>
-        <button class="remember" title="Сохранить в долгую память">⛧ Запомнить</button>
+        <button class="remember owner-only" title="Сохранить в долгую память">⛧ Запомнить</button>
         <button class="delete" title="Удалить сообщение">✕</button>
       </div>
     </div>`;
@@ -1400,6 +1542,12 @@ $('#importInput').addEventListener('change', async e => {
   } catch (err) { toast(`Импорт: ${err.message}`, 'error'); }
 });
 
+$('#showAllChats').checked = localStorage.getItem('dark.showAllChats') === '1';
+$('#showAllChats').addEventListener('change', e => {
+  localStorage.setItem('dark.showAllChats', e.target.checked ? '1' : '0');
+  loadSessions().catch(err => toast(err.message, 'error'));
+});
+
 /* ─────────────────────── модалки (общее) ─────────────────────── */
 
 function openModal(id) { $(id).classList.remove('hidden'); }
@@ -1512,9 +1660,11 @@ function renderMemory() {
     <div class="mem-item ${m.is_active ? '' : 'inactive'} ${m.pinned ? 'pinned' : ''} ${m.id === state.memEditingId ? 'editing' : ''}" data-id="${m.id}">
       <div class="mem-top">
         <span class="mem-cat ${m.category}">${escapeHtml(state.categories[m.category] || m.category)}</span>
+        <span class="mem-scope ${m.scope === 'all' ? 'all' : ''}" title="${m.scope === 'all' ? 'Видна DARK в разговорах со всеми' : 'Только для Командира'}">${m.scope === 'all' ? '👁 для всех' : '🔒 личное'}</span>
         <span>приоритет ${m.priority}</span>
         <span>· ${fmtTime(m.updated_at)}</span>
-        <span class="mem-actions">
+        <span class="mem-actions owner-only">
+          <button data-act="scope" title="${m.scope === 'all' ? 'Сделать личной (только Командир)' : 'Открыть для всех (досье)'}">${m.scope === 'all' ? '🔒' : '👁'}</button>
           <button data-act="pin" class="${m.pinned ? 'on' : ''}" title="${m.pinned ? 'Открепить' : 'Закрепить (всегда в контексте)'}">★</button>
           <button data-act="toggle" title="${m.is_active ? 'Выключить' : 'Включить'}">${m.is_active ? '◉' : '○'}</button>
           <button data-act="edit" title="Редактировать">✎</button>
@@ -1535,6 +1685,7 @@ function resetMemoryForm(prefill = {}) {
   $('#memPriorityVal').textContent = '5';
   $('#memPinned').checked = false;
   $('#memActive').checked = true;
+  $('#memScope').value = 'owner_only';
   $('#memSave').textContent = 'Сохранить';
   renderMemory();
 }
@@ -1573,6 +1724,7 @@ $('#memoryForm').addEventListener('submit', async e => {
     priority: Number($('#memPriority').value),
     pinned: $('#memPinned').checked,
     is_active: $('#memActive').checked,
+    scope: $('#memScope').value,
   };
   try {
     if (state.memEditingId) {
@@ -1599,6 +1751,10 @@ $('#memoryList').addEventListener('click', async e => {
       case 'pin':
         await api(`/api/memory/${id}`, { method: 'PUT', body: { pinned: !item.pinned } });
         break;
+      case 'scope':
+        await api(`/api/memory/${id}`, { method: 'PUT', body: { scope: item.scope === 'all' ? 'owner_only' : 'all' } });
+        toast(item.scope === 'all' ? 'Запись теперь личная' : 'Запись открыта для всех', 'ok');
+        break;
       case 'toggle':
         await api(`/api/memory/${id}`, { method: 'PUT', body: { is_active: !item.is_active } });
         break;
@@ -1612,6 +1768,7 @@ $('#memoryList').addEventListener('click', async e => {
         $('#memPriorityVal').textContent = item.priority;
         $('#memPinned').checked = item.pinned;
         $('#memActive').checked = item.is_active;
+        $('#memScope').value = item.scope === 'all' ? 'all' : 'owner_only';
         $('#memSave').textContent = 'Обновить';
         renderMemory();
         $('#memContent').focus();
