@@ -52,10 +52,29 @@ def ollama_enabled() -> bool:
     return not config.CLOUD_MODE
 
 
+def all_gemini_models() -> list[str]:
+    return list(dict.fromkeys(config.GEMINI_DEEP_MODELS + config.GEMINI_MODELS))
+
+
+def gemini_tier(model: str) -> str:
+    """deep — модели глубокого анализа (GEMINI_DEEP_MODELS), fast — быстрые (GEMINI_MODELS и прочие)."""
+    return "deep" if model in config.GEMINI_DEEP_MODELS else "fast"
+
+
+def first_token_timeout(model: str) -> float:
+    return config.GEMINI_TIMEOUT_DEEP if gemini_tier(model) == "deep" else config.GEMINI_TIMEOUT
+
+
+def thinking_for(model: str, analysis: bool = False) -> str:
+    if gemini_tier(model) == "deep":
+        return config.GEMINI_THINKING_DEEP
+    return config.GEMINI_THINKING_ANALYSIS if analysis else config.GEMINI_THINKING
+
+
 def default_model() -> str:
     """Модель по умолчанию: в облаке DEFAULT_MODEL из Ollama бессмысленна — берём первую Gemini."""
-    if config.CLOUD_MODE and not is_gemini(config.DEFAULT_MODEL) and config.GEMINI_MODELS:
-        return config.GEMINI_MODELS[0]
+    if config.CLOUD_MODE and not is_gemini(config.DEFAULT_MODEL) and all_gemini_models():
+        return (config.GEMINI_MODELS or all_gemini_models())[0]
     return config.DEFAULT_MODEL
 
 
@@ -72,9 +91,9 @@ def _next_quota_reset() -> float:
     return reset if reset > now else reset + day
 
 
-def _mark_exhausted(model: str) -> None:
+def _mark_exhausted(model: str, why: str = "дневной лимит исчерпан") -> None:
     _exhausted_until[model] = _next_quota_reset()
-    log.warning("Gemini: дневной лимит «%s» исчерпан — до сброса квоты модель пропускается", model)
+    log.warning("Gemini: «%s» — %s, до сброса квоты (08:00 UTC) модель пропускается", model, why)
 
 
 def _is_exhausted(model: str) -> bool:
@@ -86,22 +105,43 @@ def _is_exhausted(model: str) -> bool:
 
 
 def gemini_candidates(model: str) -> list[str]:
-    """Запрошенная модель, затем остальные из GEMINI_MODELS. Исчерпанные — в конец (вдруг квоту сбросили)."""
-    ordered = [model] + [m for m in config.GEMINI_MODELS if m != model]
+    """Запрошенная модель, затем модели того же уровня (глубокие → глубокие, быстрые → быстрые),
+    потом остальные. Исчерпанные и недоступные ключу — в конец (вдруг квоту сбросили)."""
+    same = config.GEMINI_DEEP_MODELS if gemini_tier(model) == "deep" else config.GEMINI_MODELS
+    other = config.GEMINI_MODELS if gemini_tier(model) == "deep" else config.GEMINI_DEEP_MODELS
+    ordered = list(dict.fromkeys([model] + same + other))
     fresh = [m for m in ordered if not _is_exhausted(m)]
     return fresh + [m for m in ordered if m not in fresh]
 
 
+REGION_MARKERS = ("location is not supported", "user location", "not available in your country",
+                  "unsupported_country", "region", "country")
+
+
 def _quota_kind(e: BaseException) -> Optional[str]:
-    """«day» — дневной лимит, «minute» — поминутный 429, «busy» — 503 перегрузка; иначе None."""
+    """Почему модель не ответила и стоит ли пробовать следующую:
+    day — дневной лимит; plan — модели нет на бесплатном тарифе (лимит 0); minute — поминутный 429;
+    busy — 503 перегрузка; missing — 404, модель недоступна ключу. None — ошибка общая (ключ, регион…),
+    следующая модель её не исправит."""
     if genai_errors is None or not isinstance(e, genai_errors.APIError):
         return None
+    msg = str(e.message or "").lower()
+    if any(m in msg for m in REGION_MARKERS) and e.code in (400, 403):
+        return None
     if e.code == 429:
-        low = str(e.message or "").lower().replace(" ", "")
-        return "day" if "perday" in low else "minute"
+        if re.search(r"limit:\s*0\b", msg):
+            return "plan"
+        return "day" if "perday" in msg.replace(" ", "") else "minute"
     if e.code == 503 or (e.status or "") == "UNAVAILABLE":
         return "busy"
+    if e.code == 404 or "no longer available" in msg:
+        return "missing"
     return None
+
+
+SWITCH_REASON = {"day": "дневной лимит исчерпан", "plan": "нет доступа на бесплатном тарифе ключа",
+                 "minute": "лимит запросов в минуту", "busy": "модель перегружена у Google",
+                 "missing": "модель недоступна этому ключу"}
 
 
 # ───────────────────────── Gemini ─────────────────────────
@@ -115,10 +155,14 @@ def _gemini_client() -> Any:
         _client = genai.Client(
             api_key=config.GEMINI_API_KEY,
             http_options=genai_types.HttpOptions(
-                timeout=int(config.GEMINI_TIMEOUT * 1000),
+                timeout=int(max(config.GEMINI_TIMEOUT, config.GEMINI_TIMEOUT_DEEP) * 1000),
                 # без повторов: на бесплатном ключе 429 — это обычно дневной лимит, повтор его только жжёт,
                 # а человек должен сразу увидеть причину и переключить модель
                 retry_options=genai_types.HttpRetryOptions(attempts=1),
+                # регион сервера не пускают к Google — можно ходить через свой прокси или шлюз
+                **({"base_url": config.GEMINI_BASE_URL} if config.GEMINI_BASE_URL else {}),
+                **({"client_args": {"proxy": config.GEMINI_PROXY},
+                    "async_client_args": {"proxy": config.GEMINI_PROXY}} if config.GEMINI_PROXY else {}),
             ),
         )
     return _client
@@ -171,8 +215,14 @@ def gemini_error_text(e: BaseException, model: str) -> str:
         low = msg.lower()
         if "api key" in low or "api_key" in low or status == "UNAUTHENTICATED" or code == 401:
             return "Gemini: ключ GEMINI_API_KEY не принят Google. Проверь ключ в .env и перезапусти сервер."
-        if "location" in low or "region" in low or "country" in low:
-            return "Gemini недоступен из твоего региона. Используй локальную модель Ollama (или VPN)."
+        if any(m in low for m in REGION_MARKERS):
+            where = ("регион, где запущен сервер (Render)" if config.CLOUD_MODE else "твой регион / IP")
+            fix = ("Смени регион сервиса на Render (Frankfurt / Oregon) или задай GEMINI_PROXY." if config.CLOUD_MODE
+                   else "Включи VPN, задай GEMINI_PROXY в .env или выбери локальную модель Ollama.")
+            return f"Gemini: Google не пускает запросы через {where}. {fix}"
+        if code == 429 and re.search(r"limit:\s*0\b", low):
+            return (f"Gemini: «{model}» недоступна на бесплатном тарифе ключа (лимит 0). "
+                    "Выбери другую модель или подключи оплату в Google AI Studio.")
         if code == 429:
             if "per day" in low or "perday" in low.replace(" ", ""):
                 limit = re.search(r"limit:\s*(\d+)", msg)
@@ -183,8 +233,9 @@ def gemini_error_text(e: BaseException, model: str) -> str:
                     "Подожди минуту или переключись на другую модель / локальную Ollama.")
         if code == 503 or status == "UNAVAILABLE":
             return f"Gemini: модель «{model}» сейчас перегружена у Google. Попробуй позже или выбери другую."
-        if code == 404:
-            return f"Gemini: модель «{model}» недоступна для твоего ключа. Выбери другую в списке."
+        if code == 404 or "no longer available" in low:
+            return (f"Gemini: модель «{model}» недоступна для твоего ключа (или снята Google). "
+                    "Выбери другую в списке или поправь GEMINI_MODELS / GEMINI_DEEP_MODELS.")
         if code == 403:
             return "Gemini: доступ запрещён (403). Проверь, что для ключа включён Gemini API."
         if code and code >= 500:
@@ -220,13 +271,19 @@ async def _gemini_stream(model: str, system: str, history: list[dict[str, str]],
         yield ("error", "Gemini не настроен: добавь GEMINI_API_KEY в .env и перезапусти сервер "
                         "(и установи пакет: pip install google-genai).")
         return
-    max_tokens = int(options.get("max_output_tokens") or config.GEMINI_MAX_OUTPUT)
-    cfg = _gemini_config(system, temperature=temperature, top_p=top_p, max_tokens=max_tokens,
-                         stop=options.get("stop"), thinking=options.get("thinking") or config.GEMINI_THINKING)
     contents = _gemini_contents(history)
     candidates = gemini_candidates(model)
     started = time.monotonic()
-    for idx, current in enumerate(candidates):
+    no_thinking: set[str] = set()
+    idx = 0
+    while idx < len(candidates):
+        current = candidates[idx]
+        # глубина размышлений — под конкретную модель: сильные думают на GEMINI_THINKING_DEEP
+        thinking = None if current in no_thinking else thinking_for(current, options.get("analysis", False))
+        max_tokens = int(options.get("max_output_tokens") or (
+            config.GEMINI_MAX_OUTPUT_DEEP if gemini_tier(current) == "deep" else config.GEMINI_MAX_OUTPUT))
+        cfg = _gemini_config(system, temperature=temperature, top_p=top_p, max_tokens=max_tokens,
+                             stop=options.get("stop"), thinking=thinking)
         usage: Any = None
         got_text = False
         blocked: Optional[str] = None
@@ -245,15 +302,19 @@ async def _gemini_stream(model: str, system: str, history: list[dict[str, str]],
                     got_text = True
                     yield ("token", text)
         except Exception as e:  # noqa: BLE001 — всё превращаем в понятную ошибку для чата
-            log.warning("Gemini (%s): %r", current, e)
+            log.warning("Gemini (%s): %s", current, gemini_error_text(e, current))
+            # модель не понимает заданную глубину размышлений — та же модель ещё раз, без неё
+            if (not got_text and thinking and current not in no_thinking
+                    and getattr(e, "code", None) == 400 and "thinking" in str(getattr(e, "message", "")).lower()):
+                no_thinking.add(current)
+                continue
             kind = _quota_kind(e)
-            if kind == "day":
-                _mark_exhausted(current)
+            if kind in ("day", "plan", "missing"):
+                _mark_exhausted(current, SWITCH_REASON[kind])
             nxt = candidates[idx + 1] if idx + 1 < len(candidates) else None
             if kind and not got_text and nxt:
-                reason = {"day": "дневной лимит исчерпан", "minute": "лимит запросов в минуту",
-                          "busy": "модель перегружена"}[kind]
-                yield ("switch", {"from": current, "to": nxt, "reason": reason})
+                yield ("switch", {"from": current, "to": nxt, "reason": SWITCH_REASON[kind]})
+                idx += 1
                 continue
             yield ("error", gemini_error_text(e, current))
             return
@@ -290,8 +351,8 @@ async def _gemini_complete(model: str, system: str, user: str, max_tokens: int,
         except Exception as e:  # noqa: BLE001
             log.warning("Gemini (%s) служебный запрос не удался: %r", current, e)
             kind = _quota_kind(e)
-            if kind == "day":
-                _mark_exhausted(current)
+            if kind in ("day", "plan", "missing"):
+                _mark_exhausted(current, SWITCH_REASON[kind])
             if not kind:
                 return None
     return None

@@ -20,6 +20,10 @@ services:
         sync: false
       - key: GEMINI_MODELS
         value: gemini-3.1-flash-lite,gemini-3.6-flash
+      - key: GEMINI_DEEP_MODELS      # глубокий анализ и разбор
+        value: gemini-4-hydrogen,gemini-3.8-flash
+      - key: GEMINI_THINKING_DEEP
+        value: HIGH
       - key: GEMINI_THINKING
         value: LOW
       - key: GEMINI_THINKING_ANALYSIS

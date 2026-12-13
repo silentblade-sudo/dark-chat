@@ -62,23 +62,39 @@ MEMORY_LIMIT: int = _int("MEMORY_LIMIT", 30)
 
 # ── Google Gemini (облачный провайдер рядом с Ollama) ──
 GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "").strip()
-# Модели Gemini в селекторе (через запятую). Доступность зависит от ключа: см. README
-GEMINI_MODELS: list[str] = [
-    m.strip() for m in os.getenv(
-        "GEMINI_MODELS", "gemini-3.6-flash,gemini-3.1-flash-lite").split(",") if m.strip()
-]
+def _models(name: str, default: str) -> list[str]:
+    return list(dict.fromkeys(m.strip() for m in os.getenv(name, default).split(",") if m.strip()))
+
+
+# Быстрые модели Gemini для обычного чата и лёгких задач (через запятую). Доступность зависит от ключа: см. README
+GEMINI_MODELS: list[str] = _models("GEMINI_MODELS", "gemini-3.6-flash,gemini-3.1-flash-lite")
+# Сильные модели для глубокого анализа и разбора: в селекторе отдельной группой, думают дольше (GEMINI_THINKING_DEEP).
+# Пусто — группы нет. Модель, которой нет у ключа (404) или нет на бесплатном тарифе (лимит 0), сервер
+# пропустит и честно сообщит, на какую переключился.
+GEMINI_DEEP_MODELS: list[str] = [m for m in _models("GEMINI_DEEP_MODELS", "gemini-4-hydrogen,gemini-3.8-flash")
+                                 if m not in GEMINI_MODELS]
+# Через какой адрес ходить в Gemini: свой шлюз/прокси, если Google не пускает из региона сервера.
+# Пусто — напрямую. Ключи и пароли в коде не хранятся, только в .env / переменных Render.
+GEMINI_PROXY: str = os.getenv("GEMINI_PROXY", "").strip()        # http(s)://… или socks5://…
+GEMINI_BASE_URL: str = os.getenv("GEMINI_BASE_URL", "").strip()  # совместимый шлюз вместо generativelanguage
 # Сколько токенов истории отдавать Gemini дословно. Окно модели ~1М; 200 000 — почти без обрезки и
 # в пределах бесплатной квоты Google на входящие токены в минуту. Сводка включается только сверх этого.
 GEMINI_CTX: int = _int("GEMINI_CTX", 200000)
 # Лимит ответа Gemini (вместе с «размышлениями» модели)
 GEMINI_MAX_OUTPUT: int = _int("GEMINI_MAX_OUTPUT", 8192)
+# У моделей глубокого анализа размышления длинные — даём им больше места, чтобы ответ не обрезался
+GEMINI_MAX_OUTPUT_DEEP: int = _int("GEMINI_MAX_OUTPUT_DEEP", 32768)
 # Сколько ждать первого ответа Gemini, секунды (облаку не нужно столько, сколько CPU)
 GEMINI_TIMEOUT: float = _float("GEMINI_TIMEOUT", 120.0)
+# Сильные модели на глубоких размышлениях и под нагрузкой Google думают дольше
+GEMINI_TIMEOUT_DEEP: float = _float("GEMINI_TIMEOUT_DEEP", 300.0)
 # Глубина «размышлений» Gemini перед ответом: MINIMAL / LOW / MEDIUM / HIGH.
 # По умолчанию модель думает долго (~40 с даже на «привет») — для чата хватает LOW (~1–2 с)
 GEMINI_THINKING: str = os.getenv("GEMINI_THINKING", "LOW").strip().upper()
 # Для полного разбора конфликтной переписки — поглубже
 GEMINI_THINKING_ANALYSIS: str = os.getenv("GEMINI_THINKING_ANALYSIS", "MEDIUM").strip().upper()
+# Модели глубокого анализа (GEMINI_DEEP_MODELS) думают так и в чате, и в разборе — ради этого их и выбирают
+GEMINI_THINKING_DEEP: str = os.getenv("GEMINI_THINKING_DEEP", "HIGH").strip().upper()
 
 # ── Облако (Render / Railway) ──
 # CLOUD_MODE=1: локальной Ollama нет — сервер её не опрашивает, в интерфейсе только модели Gemini

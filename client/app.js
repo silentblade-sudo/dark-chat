@@ -861,15 +861,23 @@ function renderModelSelect(selected) {
   // в облаке локальных моделей нет вовсе — прячем, чтобы не путать
   const local = names.filter(n => !isGeminiModel(n) && !state.cloudMode);
   const cloud = names.filter(isGeminiModel);
+  const deep = cloud.filter(n => modelTier(n) === 'deep');
+  const fast = cloud.filter(n => modelTier(n) !== 'deep');
   el.modelSelect.innerHTML =
     (local.length ? `<optgroup label="Локальные · Ollama (офлайн)">${local.map(option).join('')}</optgroup>` : '') +
-    (cloud.length ? `<optgroup label="Облако · Google Gemini">${cloud.map(option).join('')}</optgroup>` : '');
+    (deep.length ? `<optgroup label="Gemini · глубокий анализ и разбор">${deep.map(option).join('')}</optgroup>` : '') +
+    (fast.length ? `<optgroup label="Gemini · быстрые">${fast.map(option).join('')}</optgroup>` : '');
   const usable = names.filter(n => !offline(n));
   el.modelSelect.value = current && usable.includes(current) ? current
     : (state.defaultModel && usable.includes(state.defaultModel) ? state.defaultModel : (usable[0] || names[0] || ''));
-  el.modelSelect.title = isGeminiModel(el.modelSelect.value)
-    ? 'Облачная модель Google Gemini — нужен интернет' : 'Локальная модель Ollama — работает офлайн';
+  el.modelSelect.title = modelTitle(el.modelSelect.value);
 }
+
+/** deep — сильная модель для глубокого анализа (думает дольше), fast — быстрая. */
+const modelTier = n => (state.modelInfo || []).find(m => m.name === n)?.tier || 'fast';
+const modelTitle = n => !isGeminiModel(n) ? 'Локальная модель Ollama — работает офлайн'
+  : modelTier(n) === 'deep' ? 'Gemini для глубокого анализа и разбора: думает дольше, отвечает основательнее'
+  : 'Быстрая модель Google Gemini — для обычного чата и лёгких задач';
 
 /* ─────────────────────── пресеты ─────────────────────── */
 
@@ -1495,6 +1503,24 @@ async function readImage(file, ext) {
            summary: `${w}×${h}${compressed ? ' · сжато' : ''}` };
 }
 
+/** Текст файла в правильной кодировке: UTF-8, UTF-16 (логи PowerShell, с BOM) или Windows-1251. */
+async function decodeTextFile(file) {
+  const buf = new Uint8Array(await file.arrayBuffer());
+  if (buf[0] === 0xFF && buf[1] === 0xFE) return new TextDecoder('utf-16le').decode(buf.subarray(2));
+  if (buf[0] === 0xFE && buf[1] === 0xFF) return new TextDecoder('utf-16be').decode(buf.subarray(2));
+  if (buf[0] === 0xEF && buf[1] === 0xBB && buf[2] === 0xBF) return new TextDecoder('utf-8').decode(buf.subarray(3));
+  // UTF-16 без BOM: каждый второй байт — ноль
+  const sample = buf.subarray(0, 4096);
+  let zerosOdd = 0;
+  for (let i = 1; i < sample.length; i += 2) if (sample[i] === 0) zerosOdd++;
+  if (sample.length > 64 && zerosOdd > sample.length / 4) return new TextDecoder('utf-16le').decode(buf);
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(buf);
+  } catch {
+    return new TextDecoder('windows-1251').decode(buf); // старые логи и выгрузки Windows
+  }
+}
+
 /** Читает файл как текст и готовит вложение. Для JSON — проверка и красивое форматирование. */
 async function readAttachment(file) {
   let ext = (file.name.includes('.') ? file.name.split('.').pop() : '').toLowerCase();
@@ -1506,7 +1532,7 @@ async function readAttachment(file) {
   if (file.size > ATTACH.maxBytes) {
     throw new Error(`«${file.name}» весит ${fmtSize(file.size)} — максимум ${fmtSize(ATTACH.maxBytes)}.`);
   }
-  let text = await file.text();
+  let text = await decodeTextFile(file);
   if (text.includes('\u0000')) throw new Error(`«${file.name}» похож на бинарный файл, а не на текст.`);
   if (!text.trim()) throw new Error(`«${file.name}» пустой.`);
   const item = { name: file.name, ext, size: file.size, content: text, jsonValid: null, summary: '', truncated: false };
@@ -2286,8 +2312,7 @@ $('#newChatBtn').addEventListener('click', () => {
 });
 $('#refreshModels').addEventListener('click', async () => { await loadModels(); toast('Список моделей обновлён'); });
 el.modelSelect.addEventListener('change', () => {
-  el.modelSelect.title = isGeminiModel(el.modelSelect.value)
-    ? 'Облачная модель Google Gemini — нужен интернет' : 'Локальная модель Ollama — работает офлайн';
+  el.modelSelect.title = modelTitle(el.modelSelect.value);
   syncSessionSettings();
 });
 el.presetSelect.addEventListener('change', syncSessionSettings);

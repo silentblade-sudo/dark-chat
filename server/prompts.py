@@ -171,6 +171,12 @@ GEMINI_RULES = """\
 
 _SPEAKER_LINE = re.compile(r"^\s*(?:\[[^\]]{1,25}\]\s*)?[^\s:\]]{1,25}(?:\s[^\s:]{1,20})?\s*:\s+\S", re.MULTILINE)
 _DASH_LINE = re.compile(r"^\s*[—–-]\s+\S", re.MULTILINE)
+# «INFO: …», «ERROR: …», «GET: …» — уровни логов и служебные метки, а не собеседники
+_NOT_SPEAKERS = {
+    "info", "error", "err", "warn", "warning", "debug", "trace", "fatal", "critical", "notice", "alert",
+    "exception", "traceback", "caused by", "stack", "file", "line", "at", "get", "post", "put", "delete",
+    "http", "https", "url", "status", "code", "message", "msg", "level", "time", "date", "timestamp",
+}
 
 
 # ───────────── память чата: сжатие старых сообщений ─────────────
@@ -208,7 +214,10 @@ def looks_like_conversation(text: str) -> bool:
     lines = [ln for ln in text.splitlines() if ln.strip()]
     if len(lines) < 3:
         return False
-    counts = Counter(m.group(0).split(":", 1)[0].strip().lower() for m in _SPEAKER_LINE.finditer(text))
+    counts = Counter(
+        label for label in (re.sub(r"^\s*\[[^\]]*\]\s*", "", m.group(0)).split(":", 1)[0].strip().lower()
+                            for m in _SPEAKER_LINE.finditer(text))
+        if label not in _NOT_SPEAKERS and not re.fullmatch(r"[\d\s.\-/]+", label))
     # минимум две стороны, одна из которых говорит повторно (отсекает списки «Плюсы: … Минусы: …»)
     if len(counts) >= 2 and sum(counts.values()) >= 3 and max(counts.values()) >= 2:
         return True

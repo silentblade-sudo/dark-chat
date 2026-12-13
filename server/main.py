@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import hashlib
 import json
 import logging
@@ -38,7 +39,7 @@ async def lifespan(_: FastAPI):
     db.init_db()
     log.info("БД: %s | Ollama: %s | модель по умолчанию: %s | Gemini: %s | код доступа: %s",
              config.DB_PATH, "выключена (CLOUD_MODE)" if config.CLOUD_MODE else config.OLLAMA_URL,
-             llm.default_model(), ", ".join(config.GEMINI_MODELS) if llm.gemini_enabled() else "выключен",
+             llm.default_model(), ", ".join(llm.all_gemini_models()) if llm.gemini_enabled() else "выключен",
              "включён" if config.ACCESS_CODE else "нет")
     yield
 
@@ -261,8 +262,10 @@ async def list_models() -> dict[str, Any]:
     """Локальные модели Ollama + облачные Gemini (если задан GEMINI_API_KEY).
     CLOUD_MODE: Ollama не опрашивается, в списке только Gemini.
     Ollama недоступна локально: модель по умолчанию помечается offline, активными остаются Gemini."""
-    gemini = [{"name": n, "provider": "gemini", "size": None, "family": "gemini", "parameter_size": None}
-              for n in config.GEMINI_MODELS] if llm.gemini_enabled() else []
+    # tier: deep — глубокий анализ (GEMINI_DEEP_MODELS), fast — быстрые (GEMINI_MODELS)
+    gemini = [{"name": n, "provider": "gemini", "size": None, "family": "gemini", "parameter_size": None,
+               "tier": llm.gemini_tier(n), "vision": True}
+              for n in llm.all_gemini_models()] if llm.gemini_enabled() else []
     base = {"cloud_mode": config.CLOUD_MODE, "gemini": bool(gemini)}
     if not llm.ollama_enabled():
         return {**base, "online": False, "default": llm.default_model(), "models": gemini}
@@ -689,6 +692,10 @@ def _sse(obj: dict[str, Any]) -> str:
     return f"data: {json.dumps(obj, ensure_ascii=False)}\n\n"
 
 
+# уведомление о подмене модели для текущего запроса (показывается в чате событием notice)
+_MODEL_NOTICE: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("dark_model_notice", default=None)
+
+
 def _resolve_context(session_id: Optional[str], model: Optional[str], preset_id: Optional[int],
                      force_new: bool = False) -> tuple[dict[str, Any], dict[str, Any], str]:
     """Возвращает (сессия, пресет, модель); создаёт сессию при необходимости."""
@@ -709,7 +716,9 @@ def _resolve_context(session_id: Optional[str], model: Optional[str], preset_id:
 
     chosen_model = model or (session["model"] if session else None) or llm.default_model()
     if config.CLOUD_MODE and not llm.is_gemini(chosen_model):
-        # в облаке Ollama нет: старый чат с локальной моделью продолжаем на Gemini
+        # в облаке Ollama нет: старый чат с локальной моделью продолжаем на Gemini — и честно говорим об этом
+        _MODEL_NOTICE.set(f"«{chosen_model}» — локальная модель Ollama, а в облаке её нет. "
+                          f"Отвечает {llm.default_model()}.")
         chosen_model = llm.default_model()
 
     if session is None:
@@ -965,14 +974,14 @@ async def _conversation_mode(text: str, model: str) -> tuple[str, Optional[str],
     if llm.is_gemini(model):
         # Gemini сама отличает бытовуху от конфликта (плюс GEMINI_RULES); отдельный запрос-классификатор
         # съел бы лишний запрос из дневной квоты бесплатного ключа
-        return ANALYSIS_INSTRUCTIONS, "auto", {"thinking": config.GEMINI_THINKING_ANALYSIS}
+        return ANALYSIS_INSTRUCTIONS, "auto", {"analysis": True}  # глубина — llm.thinking_for()
     mode = await _classify_conversation(text, model)
     if mode == "casual":
         # короткая выжимка: ограничиваем длину и обрываем, если модель начнёт «продолжать» чат
         return CASUAL_INSTRUCTIONS, mode, {"num_predict": 220, "max_output_tokens": 2048,
                                            "stop": ["\nuser", "\nЯ:", "<|im_start|>"]}
     if mode == "conflict":
-        return CONFLICT_INSTRUCTIONS, mode, {"thinking": config.GEMINI_THINKING_ANALYSIS}
+        return CONFLICT_INSTRUCTIONS, mode, {"analysis": True}
     return ANALYSIS_INSTRUCTIONS, "auto", {}
 
 
@@ -986,6 +995,8 @@ def _stream_reply(session: dict[str, Any], preset: dict[str, Any], model: str, u
     Любая ошибка превращается в SSE-событие error, после которого стрим закрывается."""
     session_id = session["id"]
     speaker = auth.current_user()  # кто пишет: для журнала друзей и гостей
+    notice = _MODEL_NOTICE.get()
+    _MODEL_NOTICE.set(None)  # соединение keep-alive обслуживает и следующие запросы — не протаскиваем
     user_msg_id = db.add_message(session_id, "user", user_content, kind=kind, attachments=attachments)
 
     title = session["title"]
@@ -1046,6 +1057,8 @@ def _stream_reply(session: dict[str, Any], preset: dict[str, Any], model: str, u
                     "model": model,
                     "preset_id": preset["id"],
                 })
+                if notice:
+                    yield _sse({"type": "notice", "message": notice})
                 if any(att_mod.is_image(a) for a in attachments or []) and not llm.supports_images(model):
                     yield _sse({"type": "notice", "message":
                                 f"{model} не умеет смотреть картинки — DARK увидит только имя файла. "
@@ -1103,7 +1116,7 @@ def _stream_reply(session: dict[str, Any], preset: dict[str, Any], model: str, u
                         waited = int(loop.time() - started)
                         if not parts:
                             cloud = llm.is_gemini(model)
-                            if waited >= (config.GEMINI_TIMEOUT + 10 if cloud else config.FIRST_TOKEN_TIMEOUT):
+                            if waited >= (llm.first_token_timeout(used_model) + 10 if cloud else config.FIRST_TOKEN_TIMEOUT):
                                 error = (f"Gemini не начал отвечать за {waited} с — проверь интернет или выбери "
                                          "другую модель." if cloud else
                                          f"Модель не начала отвечать за {waited} с. Ollama занята другим запросом "
@@ -1184,7 +1197,8 @@ async def chat_stream(body: ChatRequest) -> StreamingResponse:
         raise HTTPException(422, "Пустое сообщение")
     session, preset, model = _resolve_context(body.session_id, body.model, body.preset_id)
     # переписка, вставленная прямо в чат (или прикреплённая текстом): сначала определяем, бытовуха это или конфликт
-    probe = message + "\n\n" + "\n\n".join(f["content"][:20000] for f in files if f["ext"] in ("txt", "log", "md"))
+    # переписку ищем в тексте и в .txt/.md; логи (.log) — это журнал, а не диалог, их не классифицируем
+    probe = message + "\n\n" + "\n\n".join(f["content"][:20000] for f in files if f["ext"] in ("txt", "md"))
     hint = message or ("Файл: " + ", ".join(f["name"] for f in files))
     return _stream_reply(session, preset, model, message, kind="chat", use_memory=body.use_memory,
                          temperature=body.temperature, top_p=body.top_p, title_hint=hint,
