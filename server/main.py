@@ -13,14 +13,14 @@ from datetime import datetime
 from collections import OrderedDict
 import sqlite3
 from contextlib import asynccontextmanager
-from typing import Literal, Any, AsyncIterator, Optional
+from typing import Annotated, Literal, Any, AsyncIterator, Optional
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import AfterValidator, BaseModel, Field
 
 from . import activity, attachments as att_mod, auth, config, db, llm
 from .attachments import Attachment, AttachmentError
@@ -147,9 +147,24 @@ class PresetUpdate(BaseModel):
     is_default: Optional[bool] = None
 
 
+def _memory_text(v: Any) -> Any:
+    """Содержание записи памяти: без пробелов по краям, не пустое, не длиннее MEMORY_MAX_CHARS."""
+    if v is None or not isinstance(v, str):
+        return v
+    v = v.replace("\x00", "").strip()
+    if not v:
+        raise ValueError("Пустая запись")
+    if len(v) > config.MEMORY_MAX_CHARS:
+        raise ValueError(f"Запись длиннее {config.MEMORY_MAX_CHARS:,} символов ({len(v):,})".replace(",", " "))
+    return v
+
+
+MemoryText = Annotated[str, AfterValidator(_memory_text)]
+
+
 class MemoryIn(BaseModel):
     category: str = "fact"
-    content: str = Field(min_length=1, max_length=8000)
+    content: MemoryText
     priority: int = Field(5, ge=1, le=10)
     pinned: bool = False
     is_active: bool = True
@@ -160,7 +175,7 @@ class MemoryIn(BaseModel):
 
 class MemoryUpdate(BaseModel):
     category: Optional[str] = None
-    content: Optional[str] = Field(None, min_length=1, max_length=8000)
+    content: Optional[MemoryText] = None
     priority: Optional[int] = Field(None, ge=1, le=10)
     pinned: Optional[bool] = None
     is_active: Optional[bool] = None
@@ -254,7 +269,8 @@ async def health() -> dict[str, Any]:
         except httpx.HTTPError:
             pass
     return {"status": "ok", "cloud_mode": config.CLOUD_MODE, "ollama": ollama_ok,
-            "gemini": llm.gemini_enabled(), "access_code": bool(config.ACCESS_CODE)}
+            "gemini": llm.gemini_enabled(), "access_code": bool(config.ACCESS_CODE),
+            "memory_max_chars": config.MEMORY_MAX_CHARS}
 
 
 @app.get("/api/models")
@@ -372,7 +388,7 @@ async def tts(body: TTSRequest) -> Response:
 
 class MemoryImportItem(BaseModel):
     category: str = "note"
-    content: str = Field(min_length=1, max_length=8000)
+    content: MemoryText
     priority: int = Field(5, ge=1, le=10)
     pinned: bool = False
     scope: Literal["all", "owner_only"] = "owner_only"
@@ -395,6 +411,10 @@ def _memory_norm(text: str) -> str:
 async def memory_import(body: MemoryImportIn) -> dict[str, int]:
     """Пакетный импорт записей (из JSON-файлов в окне «Долгая память»). Дубликаты — по тексту или заголовку."""
     _require_owner()
+    total = sum(len(it.content) for it in body.items)
+    if total > config.MEMORY_IMPORT_MAX_CHARS:
+        raise HTTPException(413, f"Слишком большой импорт: {total:,} символов, можно до "
+                                 f"{config.MEMORY_IMPORT_MAX_CHARS:,}. Раздели файл на части.".replace(",", " "))
     existing = db.list_memory()
     seen_text = {_memory_norm(m["content"]) for m in existing}
     seen_title = {_memory_title(m["content"]) for m in existing}
@@ -657,7 +677,7 @@ async def memory_from_message(message_id: int, category: str = "note") -> dict[s
     msg = db.get_message(message_id)
     if not msg:
         raise HTTPException(404, "Сообщение не найдено")
-    return db.create_memory(category, msg["content"][:8000], source_message_id=message_id)
+    return db.create_memory(category, msg["content"][:config.MEMORY_MAX_CHARS], source_message_id=message_id)
 
 
 @app.put("/api/memory/{item_id}")
@@ -679,11 +699,13 @@ async def memory_delete(item_id: int) -> dict[str, bool]:
 
 
 @app.get("/api/memory/preview")
-async def memory_preview(q: str = "") -> dict[str, Any]:
-    """Что именно попадёт в системный контекст для запроса q."""
+async def memory_preview(q: str = "", model: Optional[str] = None) -> dict[str, Any]:
+    """Что именно попадёт в системный контекст для запроса q (с бюджетом памяти этой модели)."""
     owner = auth.is_owner()
-    items = select_memory([q], include_private=owner)
-    return {"count": len(items), "block": format_memory_block(items, "owner" if owner else "guest")}
+    budget = _memory_budget(model)
+    items = _fit_memory(select_memory([q], include_private=owner), budget)
+    return {"count": len(items), "budget_tokens": budget,
+            "block": format_memory_block(items, "owner" if owner else "guest")}
 
 
 # ───────────────────────── чат и разбор ─────────────────────────
@@ -749,6 +771,8 @@ def _build_system(preset: dict[str, Any], query_texts: list[str], use_memory: bo
         # имя собеседника тоже запрос: досье на него поднимется из памяти
         queries = list(query_texts) + ([user["user_name"]] if not owner and user.get("user_name") else [])
         items = select_memory(queries, include_private=owner)  # личное Командира — только Командиру
+        # длинные записи не должны вытеснить историю и файлы: у блока памяти свой бюджет в окне модели
+        items = _fit_memory(items, _memory_budget(model))
         mem_count = len(items)
         block = format_memory_block(items, "owner" if owner else "guest")
         if block:
@@ -766,6 +790,45 @@ def _build_system(preset: dict[str, Any], query_texts: list[str], use_memory: bo
     # малые модели (3b) лучше держат правило, стоящее последним
     parts.append(STYLE_REMINDER)
     return "\n\n".join(parts), mem_count
+
+
+def _memory_budget(model: Optional[str]) -> int:
+    """Сколько токенов может занять блок долгой памяти в системном промпте этой модели."""
+    if config.MEMORY_BUDGET_TOKENS > 0:
+        return config.MEMORY_BUDGET_TOKENS
+    window = llm.context_window(model or llm.default_model())
+    share = config.MEMORY_BUDGET_SHARE if window >= 32000 else config.MEMORY_BUDGET_SHARE_SMALL
+    return max(300, int(window * share))
+
+
+MEMORY_MIN_PART_TOKENS = 120  # короче — запись не информативна, лучше не брать её совсем
+
+
+def _fit_memory(items: list[dict[str, Any]], budget: int) -> list[dict[str, Any]]:
+    """Укладывает отобранные записи (закреплённые и самые важные — первыми) в бюджет токенов.
+    Сначала берутся целиком все, что влезают (по порядку важности); остаток делится между длинными —
+    они сокращаются (начало + конец) с пометкой о полной длине; совсем без места — пропускаются.
+    Порядок записей в блоке сохраняется."""
+    costs = [_approx_tokens(it["content"]) + 8 for it in items]
+    whole: set[int] = set()
+    left = budget
+    for i, cost in enumerate(costs):
+        if cost <= left:
+            whole.add(i)
+            left -= cost
+    long_ones = [i for i in range(len(items)) if i not in whole]
+    clipped: dict[int, dict[str, Any]] = {}
+    for n, i in enumerate(long_ones):
+        room = left // (len(long_ones) - n) - 30  # поровну между оставшимися длинными
+        if room < MEMORY_MIN_PART_TOKENS:
+            room = left - 30  # на всех не хватает — достаётся важнейшим
+        if room < MEMORY_MIN_PART_TOKENS:
+            break
+        text = _clip_tokens(items[i]["content"], room)
+        clipped[i] = {**items[i], "content": f"{text}\n(запись сокращена для контекста: полностью "
+                                              f"{len(items[i]['content'])} симв.)"}
+        left -= _approx_tokens(text) + 30
+    return [items[i] if i in whole else clipped[i] for i in range(len(items)) if i in whole or i in clipped]
 
 
 def _approx_tokens(text: str) -> int:

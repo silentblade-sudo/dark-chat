@@ -1145,7 +1145,7 @@ el.messages.addEventListener('click', async e => {
     await copyText(text);
     toast('Скопировано', 'ok');
   } else if (btn.classList.contains('remember')) {
-    openMemory({ content: text.slice(0, 8000), category: 'note', sourceId: Number(node.dataset.id) || null });
+    openMemory({ content: text.slice(0, MEMORY.maxChars), category: 'note', sourceId: Number(node.dataset.id) || null });
   } else if (btn.classList.contains('delete')) {
     const id = node.dataset.id;
     if (!id) return;
@@ -1939,6 +1939,30 @@ function updateMemoryCount(items) {
   el.memoryCount.textContent = items.filter(i => i.is_active).length;
 }
 
+/** Лимит записи долгой памяти — сервер сообщает свой (MEMORY_MAX_CHARS) в /api/health. */
+const MEMORY = { maxChars: 1000000, listPreview: 4000 };
+fetch('/api/health').then(r => r.ok ? r.json() : null)
+  .then(h => { if (h?.memory_max_chars) { MEMORY.maxChars = h.memory_max_chars; updateMemCounter(); } })
+  .catch(() => {});
+
+const fmtNum = n => n.toLocaleString('ru-RU');
+
+/** Счётчик под полем «Содержание»: символы, лимит и примерный объём в токенах. */
+function updateMemCounter() {
+  const ta = $('#memContent'), out = $('#memCounter');
+  if (!ta || !out) return;
+  const len = ta.value.trim().length;
+  const cyr = (ta.value.match(/[\u0400-\u04FF]/g) || []).length;
+  const tokens = Math.round(cyr / 2.3 + (ta.value.length - cyr) / 4);
+  const over = len > MEMORY.maxChars;
+  out.textContent = `${fmtNum(len)} / ${fmtNum(MEMORY.maxChars)} символов` +
+    (len ? ` · ≈${fmtNum(tokens)} ток.` : '') +
+    (over ? ` — лишние ${fmtNum(len - MEMORY.maxChars)}` : len > 20000 ? ' — длинная запись: в промпт пойдёт сокращённой, если не влезет' : '');
+  out.classList.toggle('over', over);
+  out.classList.toggle('long', !over && len > 20000);
+  $('#memSave').disabled = over;
+}
+
 function renderMemory() {
   const list = $('#memoryList');
   if (!state.memory.length) {
@@ -1960,7 +1984,9 @@ function renderMemory() {
           <button data-act="delete" class="del" title="Удалить">✕</button>
         </span>
       </div>
-      <div class="mem-content">${escapeHtml(m.content)}</div>
+      <div class="mem-content">${m.content.length > MEMORY.listPreview
+        ? escapeHtml(m.content.slice(0, MEMORY.listPreview)) + `<span class="mem-more">… ещё ${fmtNum(m.content.length - MEMORY.listPreview)} симв. — ✎ откроет запись целиком</span>`
+        : escapeHtml(m.content)}</div>
     </div>`).join('');
 }
 
@@ -1976,6 +2002,7 @@ function resetMemoryForm(prefill = {}) {
   $('#memActive').checked = true;
   $('#memScope').value = 'owner_only';
   $('#memSave').textContent = 'Сохранить';
+  updateMemCounter();
   renderMemory();
 }
 
@@ -1993,6 +2020,7 @@ async function openMemory(prefill) {
 }
 
 $('#openMemoryBtn').addEventListener('click', () => { openMemory(); closeSidebar(); });
+$('#memContent').addEventListener('input', updateMemCounter);
 $('#memPriority').addEventListener('input', e => { $('#memPriorityVal').textContent = e.target.value; });
 $('#memCancel').addEventListener('click', () => resetMemoryForm());
 
@@ -2007,6 +2035,10 @@ $('#memoryForm').addEventListener('submit', async e => {
   e.preventDefault();
   const content = $('#memContent').value.trim();
   if (!content) { toast('Пустая запись', 'error'); return; }
+  if (content.length > MEMORY.maxChars) {
+    toast(`Запись длиннее ${fmtNum(MEMORY.maxChars)} символов — сократи или раздели на несколько`, 'error');
+    return;
+  }
   const body = {
     category: $('#memCategory').value,
     content,
@@ -2053,6 +2085,7 @@ $('#memoryList').addEventListener('click', async e => {
         $('#memFormTitle').textContent = 'Редактирование';
         $('#memCategory').value = item.category;
         $('#memContent').value = item.content;
+        updateMemCounter();
         $('#memPriority').value = item.priority;
         $('#memPriorityVal').textContent = item.priority;
         $('#memPinned').checked = item.pinned;

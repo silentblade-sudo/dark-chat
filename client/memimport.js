@@ -9,7 +9,7 @@
 (function (root) {
   'use strict';
 
-  const MAX = 7800; // сервер принимает до 8000 символов на запись — оставляем запас на «(часть 2/3)»
+  const MAX = 999000; // сервер принимает до 1 000 000 символов на запись (MEMORY_MAX_CHARS) — запас на «(часть 2/3)»
 
   const isObj = v => v && typeof v === 'object' && !Array.isArray(v);
   const str = v => (v === null || v === undefined) ? '' : String(v).trim();

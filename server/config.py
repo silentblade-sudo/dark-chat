@@ -59,6 +59,16 @@ SUMMARY_MAX_TOKENS: int = _int("SUMMARY_MAX_TOKENS", 600)
 # После сжатия хвост чата занимает не больше этой доли бюджета — сжатие идёт редко, а не каждый ход
 SUMMARY_KEEP_RATIO: float = _float("SUMMARY_KEEP_RATIO", 0.6)
 MEMORY_LIMIT: int = _int("MEMORY_LIMIT", 30)
+# Длина одной записи долгой памяти, символов. 1 000 000 — с запасом под лимит строки Firebase RTDB (10 МБ);
+# SQLite длину TEXT не ограничивает. Больше не стоит: каждая запись целиком ходит в списке памяти.
+MEMORY_MAX_CHARS: int = max(1000, _int("MEMORY_MAX_CHARS", 1_000_000))
+# Сколько символов может прийти одним импортом в память (все записи вместе)
+MEMORY_IMPORT_MAX_CHARS: int = _int("MEMORY_IMPORT_MAX_CHARS", 20_000_000)
+# Какую долю окна модели может занять блок памяти в системном промпте (остальное — история, файлы, ответ).
+# Длинные записи, не влезающие целиком, сокращаются (начало + конец); MEMORY_BUDGET_TOKENS>0 — жёсткий лимит.
+MEMORY_BUDGET_SHARE: float = _float("MEMORY_BUDGET_SHARE", 0.25)
+MEMORY_BUDGET_SHARE_SMALL: float = _float("MEMORY_BUDGET_SHARE_SMALL", 0.15)  # окно < 32k (локальная qwen)
+MEMORY_BUDGET_TOKENS: int = _int("MEMORY_BUDGET_TOKENS", 0)
 
 # ── Google Gemini (облачный провайдер рядом с Ollama) ──
 GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "").strip()
