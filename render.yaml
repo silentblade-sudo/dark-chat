@@ -21,9 +21,13 @@ services:
       - key: GEMINI_MODELS
         value: gemini-3.1-flash-lite,gemini-3.6-flash
       - key: GEMINI_DEEP_MODELS      # глубокий анализ и разбор
-        value: gemini-4-hydrogen,gemini-3.8-flash
+        value: gemini-4-hydrogen,gemini-3.8-flash,gemma-4-31b-it
       - key: GEMINI_THINKING_DEEP
         value: HIGH
+      - key: DEEPSEEK_API_KEY        # необязательно: DeepSeek V4 Pro в «Стратегии»
+        sync: false
+      - key: OPENROUTER_API_KEY      # необязательно: Claude / GPT / Kimi через OpenRouter
+        sync: false
       - key: GEMINI_THINKING
         value: LOW
       - key: GEMINI_THINKING_ANALYSIS

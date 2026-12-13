@@ -1,10 +1,12 @@
-"""Провайдеры моделей: локальная Ollama и облачный Google Gemini (SDK google-genai).
+"""Провайдеры моделей: локальная Ollama, Google Gemini (SDK google-genai) и OpenAI-совместимые
+облачные провайдеры (DeepSeek, OpenRouter, OpenAI) — через httpx.
 
 Единый интерфейс для main.py:
 - stream_chat(...)  — потоковый ответ; отдаёт события ("token", str) / ("done", stats) / ("error", str);
 - complete(...)     — разовый короткий запрос (классификатор переписки, сводка начала чата);
 - context_window()  — сколько токенов истории можно отдать модели.
-Модель Gemini определяется по имени: всё, что начинается с «gemini», идёт в Google.
+Gemini определяется по имени («gemini…»), модели других провайдеров — по спискам *_MODELS в .env,
+всё остальное — локальная Ollama.
 """
 from __future__ import annotations
 
@@ -35,16 +37,76 @@ Event = tuple[str, Any]
 
 
 def is_gemini(model: str) -> bool:
-    return (model or "").strip().lower().startswith("gemini")
+    """Модель Google AI Studio: «gemini…» или явно перечисленная в GEMINI_*MODELS (например, gemma-4-31b-it)."""
+    name = (model or "").strip()
+    return name.lower().startswith("gemini") or name in config.GEMINI_MODELS or name in config.GEMINI_DEEP_MODELS
 
 
 def gemini_enabled() -> bool:
     return bool(config.GEMINI_API_KEY) and genai is not None
 
 
+class Provider:
+    """OpenAI-совместимый облачный провайдер: DeepSeek, OpenRouter, OpenAI."""
+
+    def __init__(self, pid: str, label: str, key: str, base_url: str, fast: list[str], deep: list[str]):
+        self.id, self.label, self.key, self.base_url = pid, label, key, base_url
+        self.deep = list(dict.fromkeys(deep))
+        self.fast = [m for m in dict.fromkeys(fast) if m not in self.deep]
+
+    @property
+    def models(self) -> list[str]:
+        return self.deep + self.fast
+
+
+def compat_providers() -> list[Provider]:
+    """Включённые провайдеры (есть ключ и хотя бы одна модель), в порядке приоритета для фоллбэка."""
+    out = []
+    for pid, label, key, url, fast, deep in (
+        ("deepseek", "DeepSeek", config.DEEPSEEK_API_KEY, config.DEEPSEEK_BASE_URL,
+         config.DEEPSEEK_MODELS, config.DEEPSEEK_DEEP_MODELS),
+        ("openrouter", "OpenRouter", config.OPENROUTER_API_KEY, config.OPENROUTER_BASE_URL,
+         config.OPENROUTER_MODELS, config.OPENROUTER_DEEP_MODELS),
+        ("openai", "OpenAI", config.OPENAI_API_KEY, config.OPENAI_BASE_URL,
+         config.OPENAI_MODELS, config.OPENAI_DEEP_MODELS),
+    ):
+        p = Provider(pid, label, key, url, fast, deep)
+        if key and p.models:
+            out.append(p)
+    return out
+
+
+def compat_provider(model: str) -> Optional[Provider]:
+    if is_gemini(model):
+        return None
+    return next((p for p in compat_providers() if model in p.models), None)
+
+
+def is_cloud(model: str) -> bool:
+    """Облачная модель (Gemini или OpenAI-совместимый провайдер), а не локальная Ollama."""
+    return is_gemini(model) or compat_provider(model) is not None
+
+
+def provider_of(model: str) -> str:
+    if is_gemini(model):
+        return "gemini"
+    p = compat_provider(model)
+    return p.id if p else "ollama"
+
+
+PROVIDER_LABELS = {"gemini": "Gemini", "deepseek": "DeepSeek", "openrouter": "OpenRouter",
+                   "openai": "OpenAI", "ollama": "Ollama"}
+
+
+def provider_label(model: str) -> str:
+    return PROVIDER_LABELS.get(provider_of(model), "Модель")
+
+
 def context_window(model: str) -> int:
-    """Окно, под которое режется история. У Gemini оно огромное, но держим разумный предел."""
-    return config.GEMINI_CTX if is_gemini(model) else config.NUM_CTX
+    """Окно, под которое режется история. У облачных моделей оно огромное, но держим разумный предел."""
+    if is_gemini(model):
+        return config.GEMINI_CTX
+    return config.COMPAT_CTX if compat_provider(model) else config.NUM_CTX
 
 
 def ollama_enabled() -> bool:
@@ -61,8 +123,16 @@ def gemini_tier(model: str) -> str:
     return "deep" if model in config.GEMINI_DEEP_MODELS else "fast"
 
 
+def model_tier(model: str) -> str:
+    """deep — «Стратегия и глубокий анализ» (любой провайдер), fast — быстрые."""
+    if is_gemini(model):
+        return gemini_tier(model)
+    p = compat_provider(model)
+    return "deep" if p and model in p.deep else "fast"
+
+
 def first_token_timeout(model: str) -> float:
-    return config.GEMINI_TIMEOUT_DEEP if gemini_tier(model) == "deep" else config.GEMINI_TIMEOUT
+    return config.GEMINI_TIMEOUT_DEEP if model_tier(model) == "deep" else config.GEMINI_TIMEOUT
 
 
 def thinking_for(model: str, analysis: bool = False) -> str:
@@ -71,17 +141,38 @@ def thinking_for(model: str, analysis: bool = False) -> str:
     return config.GEMINI_THINKING_ANALYSIS if analysis else config.GEMINI_THINKING
 
 
+def cloud_models() -> list[dict[str, Any]]:
+    """Все облачные модели для селектора: провайдер, уровень, умеет ли смотреть картинки, недоступность."""
+    out: list[dict[str, Any]] = []
+    groups: list[tuple[str, list[str], list[str]]] = []
+    if gemini_enabled():
+        groups.append(("gemini", config.GEMINI_DEEP_MODELS, config.GEMINI_MODELS))
+    groups += [(p.id, p.deep, p.fast) for p in compat_providers()]
+    for pid, deep, fast in groups:
+        for name in list(dict.fromkeys(deep + fast)):
+            if any(m["name"] == name for m in out):
+                continue
+            out.append({"name": name, "provider": pid, "provider_label": PROVIDER_LABELS[pid],
+                        "size": None, "family": pid, "parameter_size": None,
+                        "tier": "deep" if name in deep else "fast", "vision": supports_images(name),
+                        "unavailable": unavailable_reason(name)})
+    return out
+
+
 def default_model() -> str:
-    """Модель по умолчанию: в облаке DEFAULT_MODEL из Ollama бессмысленна — берём первую Gemini."""
-    if config.CLOUD_MODE and not is_gemini(config.DEFAULT_MODEL) and all_gemini_models():
-        return (config.GEMINI_MODELS or all_gemini_models())[0]
+    """Модель по умолчанию: в облаке DEFAULT_MODEL из Ollama бессмысленна — берём первую облачную быструю."""
+    if config.CLOUD_MODE and not is_cloud(config.DEFAULT_MODEL):
+        if gemini_enabled() and all_gemini_models():
+            return (config.GEMINI_MODELS or all_gemini_models())[0]
+        for p in compat_providers():
+            return (p.fast or p.deep)[0]
     return config.DEFAULT_MODEL
 
 
 # ───────────── дневные лимиты Gemini и фоллбэк между моделями ─────────────
 # Google обнуляет дневные квоты бесплатного ключа в полночь по тихоокеанскому времени (~08:00 UTC).
 # Модель, упёршуюся в дневной лимит, до сброса пропускаем — не тратим на неё лишний запрос.
-_exhausted_until: dict[str, float] = {}
+_exhausted_until: dict[str, tuple[float, str]] = {}
 
 
 def _next_quota_reset() -> float:
@@ -91,22 +182,54 @@ def _next_quota_reset() -> float:
     return reset if reset > now else reset + day
 
 
-def _mark_exhausted(model: str, why: str = "дневной лимит исчерпан") -> None:
-    _exhausted_until[model] = _next_quota_reset()
-    log.warning("Gemini: «%s» — %s, до сброса квоты (08:00 UTC) модель пропускается", model, why)
+def _mark_exhausted(model: str, why: str = "дневной лимит исчерпан", seconds: Optional[float] = None) -> None:
+    until = time.time() + seconds if seconds else _next_quota_reset()
+    _exhausted_until[model] = (until, why)
+    log.warning("%s: «%s» — %s, модель пропускается до %s UTC", provider_label(model), model, why,
+                time.strftime("%H:%M", time.gmtime(until)))
 
 
 def _is_exhausted(model: str) -> bool:
-    until = _exhausted_until.get(model)
-    if until and until > time.time():
-        return True
+    return unavailable_reason(model) is not None
+
+
+def unavailable_reason(model: str) -> Optional[str]:
+    """Почему модель сейчас пропускается (лимит, нет доступа, нет средств) — или None."""
+    entry = _exhausted_until.get(model)
+    if entry and entry[0] > time.time():
+        return entry[1]
     _exhausted_until.pop(model, None)
-    return False
+    return None
+
+
+def cloud_candidates(model: str) -> list[str]:
+    """Порядок попыток: выбранная модель → тот же провайдер и уровень → (для глубокого анализа) сильные модели
+    других провайдеров → быстрые модели того же провайдера. Недоступные сейчас — в конец."""
+    tier = model_tier(model)
+    pid = provider_of(model)
+
+    def models_of(provider: str, t: str) -> list[str]:
+        if provider == "gemini":
+            if not gemini_enabled():
+                return []
+            return config.GEMINI_DEEP_MODELS if t == "deep" else config.GEMINI_MODELS
+        p = next((x for x in compat_providers() if x.id == provider), None)
+        return (p.deep if t == "deep" else p.fast) if p else []
+
+    others = (["gemini"] if gemini_enabled() else []) + [p.id for p in compat_providers()]
+    ordered = [model] + models_of(pid, tier)
+    if tier == "deep" and config.CROSS_PROVIDER_FALLBACK:
+        for other in others:
+            if other != pid:
+                ordered += models_of(other, "deep")
+    ordered += models_of(pid, "fast" if tier == "deep" else "deep")
+    ordered = list(dict.fromkeys(ordered))
+    fresh = [m for m in ordered if not _is_exhausted(m)]
+    return fresh + [m for m in ordered if m not in fresh]
 
 
 def gemini_candidates(model: str) -> list[str]:
-    """Запрошенная модель, затем модели того же уровня (глубокие → глубокие, быстрые → быстрые),
-    потом остальные. Исчерпанные и недоступные ключу — в конец (вдруг квоту сбросили)."""
+    """Только модели Gemini (для служебных запросов): выбранная, тот же уровень, остальные."""
     same = config.GEMINI_DEEP_MODELS if gemini_tier(model) == "deep" else config.GEMINI_MODELS
     other = config.GEMINI_MODELS if gemini_tier(model) == "deep" else config.GEMINI_DEEP_MODELS
     ordered = list(dict.fromkeys([model] + same + other))
@@ -140,8 +263,11 @@ def _quota_kind(e: BaseException) -> Optional[str]:
 
 
 SWITCH_REASON = {"day": "дневной лимит исчерпан", "plan": "нет доступа на бесплатном тарифе ключа",
-                 "minute": "лимит запросов в минуту", "busy": "модель перегружена у Google",
-                 "missing": "модель недоступна этому ключу"}
+                 "minute": "лимит запросов в минуту", "busy": "модель перегружена у провайдера",
+                 "missing": "модель недоступна этому ключу", "balance": "на счёте провайдера нет средств",
+                 "blocked": "сработал фильтр безопасности"}
+# какие причины запоминаем, чтобы не тратить запрос на заведомо недоступную модель (секунды; None — до сброса квот)
+SKIP_FOR = {"day": None, "plan": None, "missing": None, "balance": 3600.0}
 
 
 # ───────────────────────── Gemini ─────────────────────────
@@ -168,9 +294,15 @@ def _gemini_client() -> Any:
     return _client
 
 
+_VISION_RE = re.compile(r"^(anthropic/|google/|openai/gpt-|x-ai/grok|gpt-|deepseek-flash$)", re.I)
+
+
 def supports_images(model: str) -> bool:
-    """Картинки умеют смотреть модели Gemini; локальные модели Ollama (qwen) — нет."""
-    return is_gemini(model)
+    """Картинки видят Gemini и мультимодальные облачные модели (Claude, GPT, deepseek-flash);
+    локальные модели Ollama (qwen) — нет."""
+    if is_gemini(model):
+        return True
+    return compat_provider(model) is not None and bool(_VISION_RE.search(model))
 
 
 def _gemini_contents(history: list[dict[str, Any]]) -> list[Any]:
@@ -192,7 +324,7 @@ def _gemini_config(system: str, *, temperature: Optional[float], top_p: Optional
         # у Gemini в лимит входят и токены «размышлений» модели — оставляем им запас
         "max_output_tokens": max_tokens,
         "safety_settings": [
-            genai_types.SafetySetting(category=c, threshold="BLOCK_ONLY_HIGH")
+            genai_types.SafetySetting(category=c, threshold=config.GEMINI_SAFETY or "OFF")
             for c in ("HARM_CATEGORY_HARASSMENT", "HARM_CATEGORY_HATE_SPEECH",
                       "HARM_CATEGORY_DANGEROUS_CONTENT", "HARM_CATEGORY_SEXUALLY_EXPLICIT")
         ],
@@ -261,40 +393,30 @@ def _blocked_reason(chunk: Any) -> Optional[str]:
     return None
 
 
-async def _gemini_stream(model: str, system: str, history: list[dict[str, str]],
-                         temperature: Optional[float], top_p: Optional[float],
-                         options: dict[str, Any]) -> AsyncIterator[Event]:
-    """Стрим ответа Gemini. Если модель упёрлась в лимит (429) или перегружена (503) ещё до первого
-    токена — автоматически пробуем следующую модель из GEMINI_MODELS и сообщаем об этом событием
-    ("switch", {...})."""
-    if not gemini_enabled():
-        yield ("error", "Gemini не настроен: добавь GEMINI_API_KEY в .env и перезапусти сервер "
-                        "(и установи пакет: pip install google-genai).")
-        return
-    contents = _gemini_contents(history)
-    candidates = gemini_candidates(model)
-    started = time.monotonic()
-    no_thinking: set[str] = set()
-    idx = 0
-    while idx < len(candidates):
-        current = candidates[idx]
+async def _gemini_attempt(model: str, system: str, contents: list[Any], temperature: Optional[float],
+                          top_p: Optional[float], options: dict[str, Any]) -> AsyncIterator[Event]:
+    """Одна попытка Gemini: ("token", str)… затем ("done", stats) или ("fail", {kind, text})."""
+    no_thinking = False
+    while True:
         # глубина размышлений — под конкретную модель: сильные думают на GEMINI_THINKING_DEEP
-        thinking = None if current in no_thinking else thinking_for(current, options.get("analysis", False))
+        thinking = None if no_thinking else thinking_for(model, options.get("analysis", False))
         max_tokens = int(options.get("max_output_tokens") or (
-            config.GEMINI_MAX_OUTPUT_DEEP if gemini_tier(current) == "deep" else config.GEMINI_MAX_OUTPUT))
+            config.GEMINI_MAX_OUTPUT_DEEP if gemini_tier(model) == "deep" else config.GEMINI_MAX_OUTPUT))
         cfg = _gemini_config(system, temperature=temperature, top_p=top_p, max_tokens=max_tokens,
                              stop=options.get("stop"), thinking=thinking)
         usage: Any = None
         got_text = False
         blocked: Optional[str] = None
+        finish = ""
         try:
             stream = await _gemini_client().aio.models.generate_content_stream(
-                model=current, contents=contents, config=cfg)
+                model=model, contents=contents, config=cfg)
             async for chunk in stream:
                 usage = getattr(chunk, "usage_metadata", None) or usage
                 blocked = blocked or _blocked_reason(chunk)
                 text = ""
                 for c in getattr(chunk, "candidates", None) or []:
+                    finish = str(getattr(c, "finish_reason", "") or "") or finish
                     for p in (getattr(getattr(c, "content", None), "parts", None) or []):
                         if getattr(p, "text", None) and not getattr(p, "thought", False):
                             text += p.text
@@ -302,39 +424,86 @@ async def _gemini_stream(model: str, system: str, history: list[dict[str, str]],
                     got_text = True
                     yield ("token", text)
         except Exception as e:  # noqa: BLE001 — всё превращаем в понятную ошибку для чата
-            log.warning("Gemini (%s): %s", current, gemini_error_text(e, current))
+            log.warning("Gemini (%s): %s", model, gemini_error_text(e, model))
             # модель не понимает заданную глубину размышлений — та же модель ещё раз, без неё
-            if (not got_text and thinking and current not in no_thinking
+            if (not got_text and thinking and not no_thinking
                     and getattr(e, "code", None) == 400 and "thinking" in str(getattr(e, "message", "")).lower()):
-                no_thinking.add(current)
+                no_thinking = True
                 continue
-            kind = _quota_kind(e)
-            if kind in ("day", "plan", "missing"):
-                _mark_exhausted(current, SWITCH_REASON[kind])
-            nxt = candidates[idx + 1] if idx + 1 < len(candidates) else None
-            if kind and not got_text and nxt:
-                yield ("switch", {"from": current, "to": nxt, "reason": SWITCH_REASON[kind]})
-                idx += 1
-                continue
-            yield ("error", gemini_error_text(e, current))
+            yield ("fail", {"kind": None if got_text else _quota_kind(e), "text": gemini_error_text(e, model)})
             return
         if not got_text:
             if blocked:
-                yield ("error", f"Gemini отказался отвечать: сработал фильтр безопасности ({blocked}). "
-                                "Переформулируй или выбери локальную модель.")
+                yield ("fail", {"kind": "blocked", "text": f"Gemini отказался отвечать: сработал фильтр безопасности "
+                                                          f"({blocked}). Переформулируй или выбери другую модель."})
             else:
-                yield ("error", "Gemini вернул пустой ответ. Попробуй ещё раз или выбери другую модель.")
+                yield ("fail", {"kind": None, "text": "Gemini вернул пустой ответ. Попробуй ещё раз или выбери "
+                                                      "другую модель."})
             return
+        tail = _cut_note(blocked=bool(blocked), length="MAX_TOKENS" in finish)
+        if tail:
+            yield ("token", tail)
         out = int(getattr(usage, "candidates_token_count", 0) or 0)
         yield ("done", {
             "eval_count": out or None,
-            # Gemini присылает текст крупными кусками — «ток/с» по ним бессмысленны, показываем время ответа
+            # облако присылает текст крупными кусками — «ток/с» по ним бессмысленны, показываем время ответа
             "eval_duration": None,
             "prompt_eval_count": getattr(usage, "prompt_token_count", None),
-            "total_duration": int((time.monotonic() - started) * 1e9),
             "provider": "gemini",
-            "model": current,
+            "model": model,
         })
+        return
+
+
+def _cut_note(*, blocked: bool, length: bool) -> str:
+    """Пометка в конце ответа, если он оборвался не сам по себе — чтобы обрыв не выглядел как конец мысли."""
+    if blocked:
+        return "\n\n_(ответ оборван фильтром безопасности провайдера — продолжи вопросом или выбери другую модель)_"
+    if length:
+        return "\n\n_(ответ упёрся в лимит длины — напиши «продолжай», и я договорю)_"
+    return ""
+
+
+async def _cloud_stream(model: str, system: str, history: list[dict[str, Any]],
+                        temperature: Optional[float], top_p: Optional[float],
+                        options: dict[str, Any]) -> AsyncIterator[Event]:
+    """Стрим облачной модели с честным фоллбэком: если модель недоступна (лимит, 404, нет средств, перегрузка,
+    фильтр) ещё до первого токена — пробуем следующую из cloud_candidates() и сообщаем ("switch", {...})."""
+    if is_gemini(model) and not gemini_enabled():
+        yield ("error", "Gemini не настроен: добавь GEMINI_API_KEY в .env и перезапусти сервер "
+                        "(и установи пакет: pip install google-genai).")
+        return
+    candidates = cloud_candidates(model)
+    started = time.monotonic()
+    gemini_contents: Optional[list[Any]] = None
+    for idx, current in enumerate(candidates):
+        if is_gemini(current):
+            if gemini_contents is None:
+                gemini_contents = _gemini_contents(history)
+            attempt = _gemini_attempt(current, system, gemini_contents, temperature, top_p, options)
+        else:
+            attempt = _compat_attempt(compat_provider(current), current, system, history,  # type: ignore[arg-type]
+                                      temperature, top_p, options)
+        got_text = False
+        fail: dict[str, Any] = {"kind": None, "text": "Модель не ответила."}
+        async for kind, value in attempt:
+            if kind == "token":
+                got_text = True
+                yield ("token", value)
+            elif kind == "done":
+                value["total_duration"] = int((time.monotonic() - started) * 1e9)
+                yield ("done", value)
+                return
+            elif kind == "fail":
+                fail = value
+        reason = fail.get("kind")
+        if reason in SKIP_FOR:
+            _mark_exhausted(current, SWITCH_REASON[reason], SKIP_FOR[reason])
+        nxt = candidates[idx + 1] if idx + 1 < len(candidates) else None
+        if reason and not got_text and nxt and not _is_exhausted(nxt):
+            yield ("switch", {"from": current, "to": nxt, "reason": SWITCH_REASON.get(reason, reason)})
+            continue
+        yield ("error", fail["text"])
         return
 
 
@@ -351,11 +520,246 @@ async def _gemini_complete(model: str, system: str, user: str, max_tokens: int,
         except Exception as e:  # noqa: BLE001
             log.warning("Gemini (%s) служебный запрос не удался: %r", current, e)
             kind = _quota_kind(e)
-            if kind in ("day", "plan", "missing"):
-                _mark_exhausted(current, SWITCH_REASON[kind])
+            if kind in SKIP_FOR:
+                _mark_exhausted(current, SWITCH_REASON[kind], SKIP_FOR[kind])
             if not kind:
                 return None
     return None
+
+
+# ──────────── OpenAI-совместимые провайдеры: DeepSeek, OpenRouter, OpenAI ────────────
+
+_http: Optional[httpx.AsyncClient] = None
+
+
+def _compat_http() -> httpx.AsyncClient:
+    global _http
+    if _http is None:
+        _http = httpx.AsyncClient(proxy=config.CLOUD_PROXY or None,
+                                  timeout=httpx.Timeout(config.GEMINI_TIMEOUT_DEEP, connect=20.0))
+    return _http
+
+
+def _compat_headers(p: Provider) -> dict[str, str]:
+    h = {"Authorization": f"Bearer {p.key}", "Content-Type": "application/json"}
+    if p.id == "openrouter":
+        h["X-Title"] = "DARK chat"  # подпись приложения в статистике OpenRouter
+    return h
+
+
+def _compat_messages(system: str, history: list[dict[str, Any]], vision: bool) -> list[dict[str, Any]]:
+    msgs: list[dict[str, Any]] = [{"role": "system", "content": system}]
+    for m in history:
+        role = "assistant" if m["role"] == "assistant" else "user"
+        images = (m.get("images") or []) if vision else []
+        if images:
+            parts: list[dict[str, Any]] = [{"type": "image_url", "image_url": {
+                "url": f"data:{img['mime']};base64,{img['data']}"}} for img in images]
+            parts.append({"type": "text", "text": m["content"]})
+            msgs.append({"role": role, "content": parts})
+        else:
+            msgs.append({"role": role, "content": m["content"]})
+    return msgs
+
+
+_EFFORT_ORDER = ["off", "low", "medium", "high", "max"]
+
+
+def _apply_reasoning(p: Provider, body: dict[str, Any], effort: str) -> None:
+    """Глубина размышлений в формате провайдера. off — без размышлений (быстрее и дешевле)."""
+    effort = effort if effort in _EFFORT_ORDER else "high"
+    if p.id == "deepseek":
+        # DeepSeek: thinking включён по умолчанию; reasoning_effort — low / high / max
+        if effort == "off":
+            body["thinking"] = {"type": "disabled"}
+        else:
+            body["thinking"] = {"type": "enabled"}
+            body["reasoning_effort"] = {"low": "low", "medium": "high"}.get(effort, effort)
+    elif p.id == "openrouter":
+        # единый параметр OpenRouter для Claude / GPT / DeepSeek…; размышления в ответ не присылать
+        if effort != "off":
+            body["reasoning"] = {"effort": "high" if effort == "max" else effort, "exclude": True}
+    elif effort != "off":
+        body["reasoning_effort"] = "high" if effort == "max" else effort
+
+
+def _compat_effort(model: str, analysis: bool) -> str:
+    if model_tier(model) == "deep":
+        return config.COMPAT_REASONING_DEEP_ANALYSIS if analysis else config.COMPAT_REASONING_DEEP
+    return config.COMPAT_REASONING_ANALYSIS if analysis else config.COMPAT_REASONING
+
+
+def _err_message(raw: str) -> str:
+    try:
+        data = json.loads(raw)
+        err = data.get("error", data) if isinstance(data, dict) else data
+        if isinstance(err, dict):
+            msg = str(err.get("message") or err)
+            meta = err.get("metadata") or {}
+            if isinstance(meta, dict) and meta.get("raw"):
+                msg += f" ({str(meta['raw'])[:200]})"
+            return msg
+        return str(err)
+    except (ValueError, AttributeError):
+        return raw.strip()[:300]
+
+
+def compat_error(p: Provider, model: str, status: int, raw: str) -> dict[str, Any]:
+    """Ошибка провайдера → {kind, text}: kind говорит, есть ли смысл пробовать следующую модель."""
+    msg = _err_message(raw)
+    low = msg.lower()
+    key_env = f"{p.id.upper()}_API_KEY"
+    if status == 401 or "invalid api key" in low or "authentication" in low:
+        return {"kind": None, "text": f"{p.label}: ключ не принят. Проверь {key_env} в .env."}
+    if status == 402 or any(w in low for w in ("insufficient", "balance", "credits", "payment required")):
+        return {"kind": "balance", "text": f"{p.label}: на счёте нет средств для «{model}». Пополни баланс "
+                                           f"или выбери другую модель."}
+    if any(m in low for m in REGION_MARKERS) and status in (400, 403, 451):
+        return {"kind": None, "text": f"{p.label}: провайдер не пускает запросы из этого региона. "
+                                      "Задай CLOUD_PROXY в .env или выбери другую модель."}
+    if status == 404 or any(w in low for w in ("model not found", "does not exist", "no endpoints",
+                                                "not a valid model", "unknown model")):
+        return {"kind": "missing", "text": f"{p.label}: модели «{model}» нет у провайдера или она недоступна ключу. "
+                                           f"Поправь {p.id.upper()}_MODELS / {p.id.upper()}_DEEP_MODELS."}
+    if status == 429:
+        return {"kind": "minute", "text": f"{p.label}: слишком много запросов к «{model}». Подожди минуту."}
+    if status in (500, 502, 503, 504, 520, 524, 529):
+        return {"kind": "busy", "text": f"{p.label}: «{model}» перегружена или недоступна (ошибка {status}). "
+                                        "Попробуй позже или выбери другую модель."}
+    if status == 403 and ("moderation" in low or "flagged" in low):
+        return {"kind": "blocked", "text": f"{p.label}: запрос отклонён модерацией провайдера."}
+    if "context" in low and any(w in low for w in ("length", "too long", "maximum", "exceed")):
+        return {"kind": None, "text": f"{p.label}: текст не помещается в окно «{model}». Сократи вложения "
+                                      "или уменьши COMPAT_CTX."}
+    return {"kind": None, "text": f"{p.label}: ошибка {status}: {msg[:300]}"}
+
+
+async def _compat_attempt(p: Provider, model: str, system: str, history: list[dict[str, Any]],
+                          temperature: Optional[float], top_p: Optional[float],
+                          options: dict[str, Any]) -> AsyncIterator[Event]:
+    """Одна попытка OpenAI-совместимого провайдера (SSE /chat/completions)."""
+    deep = model_tier(model) == "deep"
+    max_tokens = int(options.get("max_output_tokens") or (
+        config.COMPAT_MAX_OUTPUT_DEEP if deep else config.COMPAT_MAX_OUTPUT))
+    body: dict[str, Any] = {"model": model, "messages": _compat_messages(system, history, supports_images(model)),
+                            "stream": True, "stream_options": {"include_usage": True}}
+    body["max_completion_tokens" if p.id == "openai" else "max_tokens"] = max_tokens
+    if temperature is not None:
+        body["temperature"] = temperature
+    if top_p is not None:
+        body["top_p"] = top_p
+    if options.get("stop"):
+        body["stop"] = list(options["stop"])[:4]
+    _apply_reasoning(p, body, _compat_effort(model, options.get("analysis", False)))
+    read_timeout = first_token_timeout(model)
+    for retry in (False, True):
+        got_text = False
+        usage: dict[str, Any] = {}
+        finish = ""
+        try:
+            async with _compat_http().stream(
+                    "POST", f"{p.base_url}/chat/completions", json=body, headers=_compat_headers(p),
+                    timeout=httpx.Timeout(read_timeout, connect=20.0, write=120.0)) as r:
+                if r.status_code >= 400:
+                    raw = (await r.aread()).decode("utf-8", errors="replace")
+                    # модель не умеет заданные размышления — повторяем без них
+                    if (not retry and r.status_code in (400, 422)
+                            and re.search(r"reasoning|thinking|effort|temperature|top_p", raw, re.I)):
+                        for k in ("reasoning", "reasoning_effort", "thinking", "temperature", "top_p"):
+                            body.pop(k, None)
+                        continue
+                    err = compat_error(p, model, r.status_code, raw)
+                    log.warning("%s (%s): %s", p.label, model, err["text"])
+                    yield ("fail", err)
+                    return
+                async for line in r.aiter_lines():
+                    if not line.startswith("data:"):
+                        continue  # пустые строки и «: OPENROUTER PROCESSING» — служебные
+                    data = line[5:].strip()
+                    if data == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(data)
+                    except ValueError:
+                        continue
+                    if chunk.get("error"):
+                        err = compat_error(p, model, int(chunk["error"].get("code") or 500)
+                                           if str(chunk["error"].get("code") or "").isdigit() else 500,
+                                           json.dumps(chunk))
+                        if got_text:
+                            err["kind"] = None
+                        log.warning("%s (%s): %s", p.label, model, err["text"])
+                        yield ("fail", err)
+                        return
+                    usage = chunk.get("usage") or usage
+                    for c in chunk.get("choices") or []:
+                        text = (c.get("delta") or {}).get("content")  # reasoning_content — мысли, не показываем
+                        if text:
+                            got_text = True
+                            yield ("token", text)
+                        finish = c.get("finish_reason") or finish
+        except httpx.TimeoutException:
+            yield ("fail", {"kind": None, "text": f"{p.label}: «{model}» не ответила за {int(read_timeout)} с. "
+                                                  "Попробуй ещё раз или выбери другую модель."})
+            return
+        except httpx.HTTPError as e:
+            log.warning("%s (%s): сеть: %r", p.label, model, e)
+            yield ("fail", {"kind": None if got_text else "busy",
+                            "text": f"{p.label}: нет связи с провайдером ({type(e).__name__}). "
+                                    "Проверь интернет или CLOUD_PROXY."})
+            return
+        if not got_text:
+            if finish == "content_filter":
+                yield ("fail", {"kind": "blocked", "text": f"{p.label}: ответ заблокирован фильтром провайдера."})
+            else:
+                yield ("fail", {"kind": None, "text": f"{p.label}: «{model}» вернула пустой ответ"
+                                                      f"{' (лимит ушёл на размышления)' if finish == 'length' else ''}. "
+                                                      "Попробуй ещё раз или выбери другую модель."})
+            return
+        tail = _cut_note(blocked=finish == "content_filter", length=finish == "length")
+        if tail:
+            yield ("token", tail)
+        yield ("done", {"eval_count": usage.get("completion_tokens"), "eval_duration": None,
+                        "prompt_eval_count": usage.get("prompt_tokens"), "provider": p.id, "model": model})
+        return
+
+
+def service_model(model: str) -> str:
+    """Для служебных запросов (сводка чата, классификатор) дорогую модель не тратим: берём быструю
+    модель того же провайдера, а если её нет — быструю Gemini."""
+    p = compat_provider(model)
+    if not p or model in p.fast:
+        return model
+    if p.fast:
+        return p.fast[0]
+    if gemini_enabled() and config.GEMINI_MODELS:
+        return config.GEMINI_MODELS[0]
+    return model
+
+
+async def _compat_complete(model: str, system: str, user: str, max_tokens: int,
+                           temperature: float) -> Optional[str]:
+    p = compat_provider(model)
+    if not p:
+        return None
+    body: dict[str, Any] = {"model": model, "temperature": temperature,
+                            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
+    body["max_completion_tokens" if p.id == "openai" else "max_tokens"] = max_tokens + 512
+    _apply_reasoning(p, body, "off")
+    try:
+        r = await _compat_http().post(f"{p.base_url}/chat/completions", json=body, headers=_compat_headers(p),
+                                      timeout=httpx.Timeout(90.0, connect=20.0))
+        if r.status_code >= 400:
+            err = compat_error(p, model, r.status_code, r.text)
+            log.warning("%s (%s) служебный запрос: %s", p.label, model, err["text"])
+            if err["kind"] in SKIP_FOR:
+                _mark_exhausted(model, SWITCH_REASON[err["kind"]], SKIP_FOR[err["kind"]])
+            return None
+        choices = r.json().get("choices") or []
+        return ((choices[0].get("message") or {}).get("content") or "").strip() or None if choices else None
+    except (httpx.HTTPError, ValueError) as e:
+        log.warning("%s (%s) служебный запрос не удался: %r", p.label, model, e)
+        return None
 
 
 # ───────────────────────── Ollama ─────────────────────────
@@ -451,9 +855,9 @@ async def _ollama_complete(model: str, system: str, user: str, max_tokens: int, 
 def stream_chat(model: str, system: str, history: list[dict[str, str]], *,
                 temperature: Optional[float] = None, top_p: Optional[float] = None,
                 options: Optional[dict[str, Any]] = None) -> AsyncIterator[Event]:
-    """options: num_predict (только Ollama), max_output_tokens и thinking (только Gemini), stop."""
-    if is_gemini(model):
-        return _gemini_stream(model, system, history, temperature, top_p, options or {})
+    """options: num_predict (только Ollama), max_output_tokens и analysis (облако), stop."""
+    if is_cloud(model):
+        return _cloud_stream(model, system, history, temperature, top_p, options or {})
     return _ollama_stream(model, system, history, temperature, top_p, options or {})
 
 
@@ -461,5 +865,10 @@ async def complete(model: str, system: str, user: str, *, max_tokens: int, tempe
                    timeout: Optional[float] = None) -> Optional[str]:
     if is_gemini(model):
         return await _gemini_complete(model, system, user, max_tokens, temperature)
+    if compat_provider(model):
+        result = await _compat_complete(service_model(model), system, user, max_tokens, temperature)
+        if result is None and gemini_enabled() and config.GEMINI_MODELS:
+            return await _gemini_complete(config.GEMINI_MODELS[0], system, user, max_tokens, temperature)
+        return result
     return await _ollama_complete(model, system, user, max_tokens, temperature,
                                   timeout or config.REQUEST_TIMEOUT)

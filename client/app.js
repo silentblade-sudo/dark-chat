@@ -827,15 +827,17 @@ async function loadModels() {
     state.defaultModel = data.default;
     state.offlineModels = data.models.filter(m => m.offline).map(m => m.name);
     state.cloudMode = !!data.cloud_mode;
-    const local = data.models.filter(m => m.provider !== 'gemini' && !m.offline).length;
-    const cloud = data.models.filter(m => m.provider === 'gemini').length;
-    const geminiPart = cloud ? ` · Gemini: ${cloud}` : '';
+    const local = data.models.filter(m => m.provider === 'ollama' && !m.offline).length;
+    const cloudModels = data.models.filter(m => m.provider && m.provider !== 'ollama');
+    const cloud = cloudModels.length;
+    const providers = [...new Set(cloudModels.map(m => m.provider_label || m.provider))].join(', ');
+    const cloudPart = cloud ? ` · облако: ${cloud} (${providers})` : '';
     if (data.cloud_mode) {
-      setOllamaStatus(cloud > 0, cloud ? `Облачный режим · Gemini: ${cloud}` : 'Облачный режим: нет GEMINI_API_KEY');
+      setOllamaStatus(cloud > 0, cloud ? `Облачный режим · моделей: ${cloud} (${providers})` : 'Облачный режим: не задан ни один ключ API');
     } else if (data.online) {
-      setOllamaStatus(true, `Ollama онлайн · моделей: ${local}${geminiPart}`);
+      setOllamaStatus(true, `Ollama онлайн · моделей: ${local}${cloudPart}`);
     } else if (cloud) {
-      setOllamaStatus(false, `Ollama офлайн · доступен Gemini: ${cloud}`);
+      setOllamaStatus(false, `Ollama офлайн · облако: ${cloud} (${providers})`);
     } else {
       setOllamaStatus(false, 'Ollama недоступна — запусти «ollama serve»');
     }
@@ -845,39 +847,60 @@ async function loadModels() {
   }
 }
 
-const isGeminiModel = name => /^gemini/i.test(name || '');
+const modelMeta = n => (state.modelInfo || []).find(m => m.name === n);
+/** Облачная модель (Gemini, DeepSeek, OpenRouter, OpenAI) — по данным сервера, иначе по имени. */
+const isCloudModel = n => {
+  const info = modelMeta(n);
+  return info ? info.provider !== 'ollama' : /^(gemini|deepseek-(flash|v\d)|anthropic\/|openai\/|google\/)/i.test(n || '');
+};
+const modelSeesImages = n => !!modelMeta(n)?.vision;
 
 function renderModelSelect(selected) {
   const current = selected || el.modelSelect.value || localStorage.getItem(LS.model) || state.defaultModel;
   const names = [...state.models];
   if (state.defaultModel && !names.includes(state.defaultModel)) names.unshift(state.defaultModel);
   if (current && !names.includes(current)) names.unshift(current);
-  const offline = n => (state.offlineModels || []).includes(n) || (state.cloudMode && !isGeminiModel(n));
-  const option = n => {
+  const offline = n => (state.offlineModels || []).includes(n) || (state.cloudMode && !isCloudModel(n));
+  const option = (n, withProvider = false) => {
+    const info = modelMeta(n);
+    const prov = withProvider && info && info.provider !== 'ollama' && info.provider !== 'gemini' ? ` · ${info.provider_label}` : '';
     const mark = offline(n) ? ' (офлайн)'
-      : !state.models.includes(n) ? (isGeminiModel(n) ? ' (нет ключа)' : ' (не установлена)') : '';
-    return `<option value="${escapeHtml(n)}"${offline(n) ? ' disabled' : ''}>${escapeHtml(n)}${mark}</option>`;
+      : !state.models.includes(n) ? (isCloudModel(n) ? ' (нет ключа)' : ' (не установлена)')
+      : info?.unavailable ? ` (сейчас: ${info.unavailable})` : '';
+    const eye = info?.vision ? ' 👁' : '';
+    return `<option value="${escapeHtml(n)}"${offline(n) ? ' disabled' : ''}>${escapeHtml(n)}${prov}${eye}${mark}</option>`;
   };
   // в облаке локальных моделей нет вовсе — прячем, чтобы не путать
-  const local = names.filter(n => !isGeminiModel(n) && !state.cloudMode);
-  const cloud = names.filter(isGeminiModel);
+  const local = names.filter(n => !isCloudModel(n) && !state.cloudMode);
+  const cloud = names.filter(isCloudModel);
   const deep = cloud.filter(n => modelTier(n) === 'deep');
-  const fast = cloud.filter(n => modelTier(n) !== 'deep');
+  const fastBy = {};
+  cloud.filter(n => modelTier(n) !== 'deep').forEach(n => {
+    const label = modelMeta(n)?.provider_label || 'Облако';
+    (fastBy[label] = fastBy[label] || []).push(n);
+  });
   el.modelSelect.innerHTML =
-    (local.length ? `<optgroup label="Локальные · Ollama (офлайн)">${local.map(option).join('')}</optgroup>` : '') +
-    (deep.length ? `<optgroup label="Gemini · глубокий анализ и разбор">${deep.map(option).join('')}</optgroup>` : '') +
-    (fast.length ? `<optgroup label="Gemini · быстрые">${fast.map(option).join('')}</optgroup>` : '');
+    (local.length ? `<optgroup label="Локальные · Ollama (офлайн)">${local.map(n => option(n)).join('')}</optgroup>` : '') +
+    (deep.length ? `<optgroup label="Стратегия и глубокий анализ">${deep.map(n => option(n, true)).join('')}</optgroup>` : '') +
+    Object.entries(fastBy).map(([label, list]) =>
+      `<optgroup label="${escapeHtml(label)} · быстрые">${list.map(n => option(n)).join('')}</optgroup>`).join('');
   const usable = names.filter(n => !offline(n));
   el.modelSelect.value = current && usable.includes(current) ? current
     : (state.defaultModel && usable.includes(state.defaultModel) ? state.defaultModel : (usable[0] || names[0] || ''));
   el.modelSelect.title = modelTitle(el.modelSelect.value);
 }
 
-/** deep — сильная модель для глубокого анализа (думает дольше), fast — быстрая. */
-const modelTier = n => (state.modelInfo || []).find(m => m.name === n)?.tier || 'fast';
-const modelTitle = n => !isGeminiModel(n) ? 'Локальная модель Ollama — работает офлайн'
-  : modelTier(n) === 'deep' ? 'Gemini для глубокого анализа и разбора: думает дольше, отвечает основательнее'
-  : 'Быстрая модель Google Gemini — для обычного чата и лёгких задач';
+/** deep — сильная модель для стратегии и глубокого анализа (думает дольше), fast — быстрая. */
+const modelTier = n => modelMeta(n)?.tier || 'fast';
+const modelTitle = n => {
+  if (!isCloudModel(n)) return 'Локальная модель Ollama — работает офлайн';
+  const info = modelMeta(n);
+  const who = info?.provider_label || 'Облако';
+  const base = modelTier(n) === 'deep'
+    ? `${who}: стратегия и глубокий анализ — думает дольше, держит детали длинных логов`
+    : `${who}: быстрая модель для обычного чата и лёгких задач`;
+  return base + (info?.vision ? ' · видит картинки' : '') + (info?.unavailable ? ` · сейчас пропускается: ${info.unavailable}` : '');
+};
 
 /* ─────────────────────── пресеты ─────────────────────── */
 
@@ -1302,9 +1325,10 @@ async function runStream(url, body, opts) {
         }
         const s = ev.stats || {};
         const prevStats = $('.msg-stats', botNode).textContent;
-        if (s.provider === 'gemini' && s.total_duration) {
+        if (s.provider && s.provider !== 'ollama' && s.total_duration) {
           const sec = (s.total_duration / 1e9).toFixed(1);
-          $('.msg-stats', botNode).textContent = `${prevStats ? prevStats + ' · ' : ''}Gemini · ${s.eval_count ? s.eval_count + ' ток · ' : ''}${sec} с`;
+          const who = modelMeta(s.model)?.provider_label || { gemini: 'Gemini', deepseek: 'DeepSeek', openrouter: 'OpenRouter', openai: 'OpenAI' }[s.provider] || s.provider;
+          $('.msg-stats', botNode).textContent = `${prevStats ? prevStats + ' · ' : ''}${who} · ${s.eval_count ? s.eval_count + ' ток · ' : ''}${sec} с`;
         } else if (s.eval_count && s.eval_duration) {
           const tps = (s.eval_count / (s.eval_duration / 1e9)).toFixed(1);
           $('.msg-stats', botNode).textContent = `${prevStats ? prevStats + ' · ' : ''}${s.eval_count} ток · ${tps} ток/с`;
@@ -1580,8 +1604,8 @@ async function addFiles(files) {
     }
   }
   renderAttachList();
-  if (images && !isGeminiModel(el.modelSelect.value)) {
-    toast(`${el.modelSelect.value || 'Эта модель'} не видит картинки — для фото и скриншотов выбери Gemini`, 'error');
+  if (images && !modelSeesImages(el.modelSelect.value)) {
+    toast(`${el.modelSelect.value || 'Эта модель'} не видит картинки — для фото и скриншотов выбери модель с 👁`, 'error');
   }
 }
 

@@ -81,7 +81,7 @@ GEMINI_MODELS: list[str] = _models("GEMINI_MODELS", "gemini-3.6-flash,gemini-3.1
 # Сильные модели для глубокого анализа и разбора: в селекторе отдельной группой, думают дольше (GEMINI_THINKING_DEEP).
 # Пусто — группы нет. Модель, которой нет у ключа (404) или нет на бесплатном тарифе (лимит 0), сервер
 # пропустит и честно сообщит, на какую переключился.
-GEMINI_DEEP_MODELS: list[str] = [m for m in _models("GEMINI_DEEP_MODELS", "gemini-4-hydrogen,gemini-3.8-flash")
+GEMINI_DEEP_MODELS: list[str] = [m for m in _models("GEMINI_DEEP_MODELS", "gemini-4-hydrogen,gemini-3.8-flash,gemma-4-31b-it")
                                  if m not in GEMINI_MODELS]
 # Через какой адрес ходить в Gemini: свой шлюз/прокси, если Google не пускает из региона сервера.
 # Пусто — напрямую. Ключи и пароли в коде не хранятся, только в .env / переменных Render.
@@ -105,6 +105,39 @@ GEMINI_THINKING: str = os.getenv("GEMINI_THINKING", "LOW").strip().upper()
 GEMINI_THINKING_ANALYSIS: str = os.getenv("GEMINI_THINKING_ANALYSIS", "MEDIUM").strip().upper()
 # Модели глубокого анализа (GEMINI_DEEP_MODELS) думают так и в чате, и в разборе — ради этого их и выбирают
 GEMINI_THINKING_DEEP: str = os.getenv("GEMINI_THINKING_DEEP", "HIGH").strip().upper()
+
+# ── Другие облачные провайдеры: OpenAI-совместимый API (DeepSeek, OpenRouter, OpenAI) ──
+# Провайдер включается, когда задан его ключ. *_MODELS — быстрые модели, *_DEEP_MODELS — «Стратегия и глубокий
+# анализ». Ключи — только в .env / переменных Render, в коде их нет.
+DEEPSEEK_API_KEY: str = os.getenv("DEEPSEEK_API_KEY", "").strip()
+DEEPSEEK_BASE_URL: str = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com").strip().rstrip("/")
+DEEPSEEK_MODELS: list[str] = _models("DEEPSEEK_MODELS", "deepseek-flash")
+DEEPSEEK_DEEP_MODELS: list[str] = _models("DEEPSEEK_DEEP_MODELS", "deepseek-v4-pro")
+# OpenRouter — один ключ на сотни моделей: Claude, GPT, DeepSeek, Kimi, Qwen… (оплата с баланса OpenRouter)
+OPENROUTER_API_KEY: str = os.getenv("OPENROUTER_API_KEY", "").strip()
+OPENROUTER_BASE_URL: str = os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1").strip().rstrip("/")
+OPENROUTER_MODELS: list[str] = _models("OPENROUTER_MODELS", "")
+OPENROUTER_DEEP_MODELS: list[str] = _models("OPENROUTER_DEEP_MODELS", "anthropic/claude-opus-5.5")
+OPENAI_API_KEY: str = os.getenv("OPENAI_API_KEY", "").strip()
+OPENAI_BASE_URL: str = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").strip().rstrip("/")
+OPENAI_MODELS: list[str] = _models("OPENAI_MODELS", "")
+OPENAI_DEEP_MODELS: list[str] = _models("OPENAI_DEEP_MODELS", "")
+# Сколько токенов истории отдавать этим моделям (у них окно до 1М, но каждый токен — деньги)
+COMPAT_CTX: int = _int("COMPAT_CTX", 200000)
+COMPAT_MAX_OUTPUT: int = _int("COMPAT_MAX_OUTPUT", 8192)
+COMPAT_MAX_OUTPUT_DEEP: int = _int("COMPAT_MAX_OUTPUT_DEEP", 32768)
+# Глубина размышлений: off / low / medium / high / max (провайдер сам приводит к своей шкале)
+COMPAT_REASONING: str = os.getenv("COMPAT_REASONING", "low").strip().lower()
+COMPAT_REASONING_ANALYSIS: str = os.getenv("COMPAT_REASONING_ANALYSIS", "high").strip().lower()
+COMPAT_REASONING_DEEP: str = os.getenv("COMPAT_REASONING_DEEP", "high").strip().lower()
+COMPAT_REASONING_DEEP_ANALYSIS: str = os.getenv("COMPAT_REASONING_DEEP_ANALYSIS", "max").strip().lower()
+# Прокси для этих провайдеров (по умолчанию тот же, что у Gemini)
+CLOUD_PROXY: str = os.getenv("CLOUD_PROXY", "").strip() or GEMINI_PROXY
+# Модель глубокого анализа недоступна (баланс, лимит, 404) — пробовать сильные модели других провайдеров
+CROSS_PROVIDER_FALLBACK: bool = os.getenv("CROSS_PROVIDER_FALLBACK", "1").strip().lower() not in ("0", "false", "no", "")
+# Фильтры безопасности Gemini: OFF / BLOCK_NONE / BLOCK_ONLY_HIGH / BLOCK_MEDIUM_AND_ABOVE.
+# OFF — разбор чужих оскорблений и логов не обрывается ложными срабатываниями
+GEMINI_SAFETY: str = os.getenv("GEMINI_SAFETY", "OFF").strip().upper()
 
 # ── Облако (Render / Railway) ──
 # CLOUD_MODE=1: локальной Ollama нет — сервер её не опрашивает, в интерфейсе только модели Gemini

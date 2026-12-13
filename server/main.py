@@ -39,7 +39,7 @@ async def lifespan(_: FastAPI):
     db.init_db()
     log.info("БД: %s | Ollama: %s | модель по умолчанию: %s | Gemini: %s | код доступа: %s",
              config.DB_PATH, "выключена (CLOUD_MODE)" if config.CLOUD_MODE else config.OLLAMA_URL,
-             llm.default_model(), ", ".join(llm.all_gemini_models()) if llm.gemini_enabled() else "выключен",
+             llm.default_model(), ", ".join(f"{m['name']} ({m['provider']})" for m in llm.cloud_models()) or "выключено",
              "включён" if config.ACCESS_CODE else "нет")
     yield
 
@@ -270,19 +270,18 @@ async def health() -> dict[str, Any]:
             pass
     return {"status": "ok", "cloud_mode": config.CLOUD_MODE, "ollama": ollama_ok,
             "gemini": llm.gemini_enabled(), "access_code": bool(config.ACCESS_CODE),
+            "providers": (["gemini"] if llm.gemini_enabled() else []) + [p.id for p in llm.compat_providers()],
             "memory_max_chars": config.MEMORY_MAX_CHARS}
 
 
 @app.get("/api/models")
 async def list_models() -> dict[str, Any]:
-    """Локальные модели Ollama + облачные Gemini (если задан GEMINI_API_KEY).
-    CLOUD_MODE: Ollama не опрашивается, в списке только Gemini.
-    Ollama недоступна локально: модель по умолчанию помечается offline, активными остаются Gemini."""
-    # tier: deep — глубокий анализ (GEMINI_DEEP_MODELS), fast — быстрые (GEMINI_MODELS)
-    gemini = [{"name": n, "provider": "gemini", "size": None, "family": "gemini", "parameter_size": None,
-               "tier": llm.gemini_tier(n), "vision": True}
-              for n in llm.all_gemini_models()] if llm.gemini_enabled() else []
-    base = {"cloud_mode": config.CLOUD_MODE, "gemini": bool(gemini)}
+    """Локальные модели Ollama + облачные (Gemini, DeepSeek, OpenRouter, OpenAI — у кого задан ключ).
+    CLOUD_MODE: Ollama не опрашивается, в списке только облачные.
+    Ollama недоступна локально: модель по умолчанию помечается offline, активными остаются облачные.
+    tier: deep — «Стратегия и глубокий анализ», fast — быстрые; unavailable — почему модель сейчас пропускается."""
+    gemini = llm.cloud_models()
+    base = {"cloud_mode": config.CLOUD_MODE, "gemini": llm.gemini_enabled(), "cloud": bool(gemini)}
     if not llm.ollama_enabled():
         return {**base, "online": False, "default": llm.default_model(), "models": gemini}
     try:
@@ -304,10 +303,10 @@ async def list_models() -> dict[str, Any]:
         return {**base, "online": True, "default": config.DEFAULT_MODEL, "models": local + gemini}
     except (httpx.HTTPError, ValueError) as e:
         log.warning("Ollama недоступна: %s", e)
-        offline = [] if llm.is_gemini(config.DEFAULT_MODEL) else [
+        offline = [] if llm.is_cloud(config.DEFAULT_MODEL) else [
             {"name": config.DEFAULT_MODEL, "provider": "ollama", "offline": True}]
         default = config.DEFAULT_MODEL if not gemini else (
-            config.DEFAULT_MODEL if llm.is_gemini(config.DEFAULT_MODEL) else gemini[0]["name"])
+            config.DEFAULT_MODEL if llm.is_cloud(config.DEFAULT_MODEL) else gemini[0]["name"])
         return {**base, "online": False, "default": default, "models": offline + gemini, "error": str(e)}
 
 
@@ -737,8 +736,8 @@ def _resolve_context(session_id: Optional[str], model: Optional[str], preset_id:
         raise HTTPException(500, "Нет ни одного пресета")
 
     chosen_model = model or (session["model"] if session else None) or llm.default_model()
-    if config.CLOUD_MODE and not llm.is_gemini(chosen_model):
-        # в облаке Ollama нет: старый чат с локальной моделью продолжаем на Gemini — и честно говорим об этом
+    if config.CLOUD_MODE and not llm.is_cloud(chosen_model):
+        # в облаке Ollama нет: старый чат с локальной моделью продолжаем на облачной — и честно говорим об этом
         _MODEL_NOTICE.set(f"«{chosen_model}» — локальная модель Ollama, а в облаке её нет. "
                           f"Отвечает {llm.default_model()}.")
         chosen_model = llm.default_model()
@@ -784,7 +783,7 @@ def _build_system(preset: dict[str, Any], query_texts: list[str], use_memory: bo
             parts.append(intel)
     if extra:
         parts.append(extra.strip())
-    if model and llm.is_gemini(model):
+    if model and llm.is_cloud(model):
         # облачная модель любит тон «вежливого психолога» — жёстко держим стиль DARK
         parts.append(GEMINI_RULES.strip())
     # малые модели (3b) лучше держат правило, стоящее последним
@@ -1034,8 +1033,8 @@ async def _classify_conversation(text: str, model: str) -> Optional[str]:
 
 async def _conversation_mode(text: str, model: str) -> tuple[str, Optional[str], dict[str, Any]]:
     """Шаг 2: инструкция и параметры генерации под тип переписки."""
-    if llm.is_gemini(model):
-        # Gemini сама отличает бытовуху от конфликта (плюс GEMINI_RULES); отдельный запрос-классификатор
+    if llm.is_cloud(model):
+        # облачная модель сама отличает бытовуху от конфликта (плюс GEMINI_RULES); отдельный запрос-классификатор
         # съел бы лишний запрос из дневной квоты бесплатного ключа
         return ANALYSIS_INSTRUCTIONS, "auto", {"analysis": True}  # глубина — llm.thinking_for()
     mode = await _classify_conversation(text, model)
@@ -1125,7 +1124,7 @@ def _stream_reply(session: dict[str, Any], preset: dict[str, Any], model: str, u
                 if any(att_mod.is_image(a) for a in attachments or []) and not llm.supports_images(model):
                     yield _sse({"type": "notice", "message":
                                 f"{model} не умеет смотреть картинки — DARK увидит только имя файла. "
-                                "Для фото и скриншотов выбери модель Gemini."})
+                                "Для фото и скриншотов выбери модель с пометкой 👁 (Gemini, Claude, GPT…)."})
 
                 # 1) переписка: бытовуха или конфликт (короткий отдельный запрос к модели)
                 extra, mode, opts = extra_system, None, {}
@@ -1178,16 +1177,17 @@ def _stream_reply(session: dict[str, Any], preset: dict[str, Any], model: str, u
                     except asyncio.TimeoutError:
                         waited = int(loop.time() - started)
                         if not parts:
-                            cloud = llm.is_gemini(model)
+                            cloud = llm.is_cloud(model)
+                            who = llm.provider_label(used_model)
                             if waited >= (llm.first_token_timeout(used_model) + 10 if cloud else config.FIRST_TOKEN_TIMEOUT):
-                                error = (f"Gemini не начал отвечать за {waited} с — проверь интернет или выбери "
+                                error = (f"{who} не начал отвечать за {waited} с — проверь интернет или выбери "
                                          "другую модель." if cloud else
                                          f"Модель не начала отвечать за {waited} с. Ollama занята другим запросом "
                                          "или не может загрузить модель — проверь «ollama ps» и попробуй ещё раз.")
                                 break
                             if waited >= 20:
                                 yield _sse({"type": "status", "message": (
-                                    f"Жду ответ Gemini ({waited} с): модель думает над длинным контекстом…" if cloud else
+                                    f"Жду ответ {who} ({waited} с): модель думает над длинным контекстом…" if cloud else
                                     f"Жду модель ({waited} с): Ollama загружает её или считает длинный контекст…")})
                         yield ": ping\n\n"
                         continue
@@ -1197,7 +1197,7 @@ def _stream_reply(session: dict[str, Any], preset: dict[str, Any], model: str, u
                             parts.append(clean)
                             yield _sse({"type": "token", "content": clean})
                     elif kind_ == "switch":
-                        # Gemini: лимит/перегрузка — сервер сам перешёл на следующую модель из списка
+                        # облако: лимит/перегрузка/нет средств — сервер сам перешёл на следующую модель
                         used_model = value["to"]
                         yield _sse({"type": "status", "message":
                                     f"{value['from']}: {value['reason']} — переключаюсь на {value['to']}…"})
