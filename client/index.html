@@ -236,8 +236,9 @@
           <label class="field">
             <span>Кому видна запись</span>
             <select id="memScope">
-              <option value="owner_only">🔒 Только для Командира</option>
-              <option value="all">👁 Для всех · досье</option>
+              <option value="owner_only">🔒 Секретно — только Командир</option>
+              <option value="trusted">🤝 Свои — Командир и подтверждённые</option>
+              <option value="all">👁 Для всех (без досье)</option>
             </select>
           </label>
           <label class="check">
@@ -265,9 +266,24 @@
         <button class="icon-btn" data-close>✕</button>
       </div>
       <div class="modal-body">
-        <p class="muted access-help">Именной код — для «своих»: DARK сразу знает, кто пришёл, и видит его досье из памяти
-          (записи «Для всех»). Гостевой код — один на всех: при входе гость называет имя. Друзья и гости видят только
-          свои чаты; права Командира есть только у кода ACCESS_CODE.</p>
+        <h3 class="acc-h">🤝 Подтверждённые «свои»</h3>
+        <p class="muted access-help">«Своим» DARK открыт полностью: архив, досье, разведданные (кроме «Секретно» и всего о
+          Командире сверх разрешённого минимума). Остальным — гостям, людям со снятым статусом и «Предателям» по досье —
+          внутреннее закрыто. Статус проверяет сервер: имя, названное в чате, прав не даёт. «Свой» входит именным кодом или
+          кодом из Telegram на любом устройстве.</p>
+        <p class="tg-note" id="tgNote"></p>
+        <form class="code-form" id="personForm" autocomplete="off">
+          <input type="text" id="personName" maxlength="40" placeholder="Имя нового «своего»" aria-label="Имя" required />
+          <button type="submit" class="btn btn-primary">✓ Подтвердить</button>
+        </form>
+        <div class="code-list" id="peopleList"></div>
+
+        <h3 class="acc-h">📱 Входы устройств</h3>
+        <div class="code-list" id="deviceList"></div>
+
+        <h3 class="acc-h">🔑 Коды доступа</h3>
+        <p class="muted access-help">Именной код — для «своего» (создаёт или дополняет его профиль). Гостевой код — один на
+          всех: гость называет имя, но остаётся гостем. Права Командира — только у ACCESS_CODE и входа Командира через Telegram.</p>
         <form class="code-form" id="codeForm" autocomplete="off">
           <select id="codeRole" aria-label="Тип кода">
             <option value="friend">Свой · именной</option>

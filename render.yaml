@@ -18,6 +18,14 @@ services:
         sync: false
       - key: ACCESS_CODE           # код входа в чат; без него страница открыта всем по ссылке
         sync: false
+      - key: TRUSTED_NAMES         # подтверждённые «свои» по умолчанию, через запятую
+        sync: false
+      - key: OWNER_BRIEF           # разрешённый минимум о Командире для «своих»
+        sync: false
+      - key: TELEGRAM_BOT_TOKEN    # вход с разных устройств кодом из Telegram
+        sync: false
+      - key: OWNER_TELEGRAM_CHAT_ID
+        sync: false
       - key: GEMINI_MODELS
         value: gemini-3.1-flash-lite,gemini-3.6-flash
       - key: GEMINI_DEEP_MODELS      # глубокий анализ и разбор

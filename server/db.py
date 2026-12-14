@@ -89,9 +89,35 @@ CREATE TABLE IF NOT EXISTS access_codes (
     role       TEXT NOT NULL CHECK (role IN ('friend', 'guest')),
     created_at TEXT NOT NULL
 );
+
+-- «Свои»: профили, которые подтвердил Командир (status trusted) или с которых статус снят (revoked)
+CREATE TABLE IF NOT EXISTS people (
+    user_id          TEXT PRIMARY KEY,
+    name             TEXT NOT NULL,
+    status           TEXT NOT NULL DEFAULT 'trusted' CHECK (status IN ('trusted', 'revoked')),
+    telegram_chat_id TEXT NOT NULL DEFAULT '',
+    created_at       TEXT NOT NULL,
+    updated_at       TEXT NOT NULL
+);
+
+-- Входы устройств (после кода из Telegram): храним только хэш токена
+CREATE TABLE IF NOT EXISTS auth_sessions (
+    token_hash TEXT PRIMARY KEY,
+    user_id    TEXT NOT NULL,
+    role       TEXT NOT NULL CHECK (role IN ('owner', 'friend')),
+    user_name  TEXT NOT NULL DEFAULT '',
+    device     TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    last_seen  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_auth_sessions_user ON auth_sessions(user_id);
 """
 
 DEFAULT_TITLE = "Новый чат"
+# Видимость записи памяти: all — общие сведения (видят все, кроме досье), trusted — «свои» и Командир,
+# owner_only — «Секретно», только Командир
+MEMORY_SCOPES = ("all", "trusted", "owner_only")
 
 
 def now() -> str:
@@ -504,7 +530,7 @@ def create_memory(category: str, content: str, priority: int = 5, pinned: bool =
                                          source_message_id, scope, created_at, updated_at)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (category, content.strip(), priority, int(pinned), int(is_active), source_message_id,
-             scope if scope in ("all", "owner_only") else "owner_only", ts, ts),
+             scope if scope in MEMORY_SCOPES else "owner_only", ts, ts),
         )
         new_id = cur.lastrowid
     return get_memory(new_id)  # type: ignore[return-value]
@@ -513,7 +539,7 @@ def create_memory(category: str, content: str, priority: int = 5, pinned: bool =
 def update_memory(item_id: int, fields: dict[str, Any]) -> Optional[dict[str, Any]]:
     allowed = {"category", "content", "priority", "pinned", "is_active", "scope"}
     data = {k: v for k, v in fields.items() if k in allowed and v is not None}
-    if data.get("scope") not in (None, "all", "owner_only"):
+    if data.get("scope") not in (None, *MEMORY_SCOPES):
         data.pop("scope")
     for k in ("pinned", "is_active"):
         if k in data:
@@ -605,7 +631,7 @@ def create_memories(items: list[dict[str, Any]]) -> int:
             """INSERT INTO memory_items (category, content, priority, pinned, is_active, scope, created_at, updated_at)
                VALUES (?, ?, ?, ?, 1, ?, ?, ?)""",
             [(it["category"], it["content"].strip(), int(it.get("priority", 5)), int(bool(it.get("pinned"))),
-              it.get("scope") if it.get("scope") in ("all", "owner_only") else "owner_only", ts, ts) for it in items],
+              it.get("scope") if it.get("scope") in MEMORY_SCOPES else "owner_only", ts, ts) for it in items],
         )
     return len(items)
 
@@ -678,3 +704,68 @@ if config.FIREBASE_DB_URL:
     for _name in _firebase.PUBLIC:
         globals()[_name] = getattr(_firebase, _name)
     STORAGE = "firebase"
+
+
+# ───────────────────────── «свои» (профили) и входы устройств ─────────────────────────
+
+def list_people() -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        return _rows(conn.execute("SELECT * FROM people ORDER BY created_at, name").fetchall())
+
+
+def get_person(user_id: str) -> Optional[dict[str, Any]]:
+    with get_conn() as conn:
+        return _row(conn.execute("SELECT * FROM people WHERE user_id = ?", (user_id,)).fetchone())
+
+
+def save_person(user_id: str, name: str, status: str = "trusted", telegram_chat_id: str = "") -> dict[str, Any]:
+    ts = now()
+    with get_conn() as conn:
+        conn.execute(
+            """INSERT INTO people (user_id, name, status, telegram_chat_id, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?)
+               ON CONFLICT(user_id) DO UPDATE SET name = excluded.name, status = excluded.status,
+                   telegram_chat_id = excluded.telegram_chat_id, updated_at = excluded.updated_at""",
+            (user_id, name, status, telegram_chat_id, ts, ts))
+    return get_person(user_id)  # type: ignore[return-value]
+
+
+def delete_person(user_id: str) -> bool:
+    with get_conn() as conn:
+        conn.execute("DELETE FROM auth_sessions WHERE user_id = ?", (user_id,))
+        return conn.execute("DELETE FROM people WHERE user_id = ?", (user_id,)).rowcount > 0
+
+
+def create_auth_session(token_hash: str, user_id: str, role: str, user_name: str, device: str,
+                        expires_at: str) -> dict[str, Any]:
+    ts = now()
+    with get_conn() as conn:
+        conn.execute("""INSERT INTO auth_sessions (token_hash, user_id, role, user_name, device, created_at,
+                                                   expires_at, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                     (token_hash, user_id, role, user_name, device[:120], ts, expires_at, ts))
+    return get_auth_session(token_hash)  # type: ignore[return-value]
+
+
+def get_auth_session(token_hash: str) -> Optional[dict[str, Any]]:
+    with get_conn() as conn:
+        return _row(conn.execute("SELECT * FROM auth_sessions WHERE token_hash = ?", (token_hash,)).fetchone())
+
+
+def touch_auth_session(token_hash: str) -> None:
+    with get_conn() as conn:
+        conn.execute("UPDATE auth_sessions SET last_seen = ? WHERE token_hash = ?", (now(), token_hash))
+
+
+def list_auth_sessions() -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        return _rows(conn.execute("SELECT * FROM auth_sessions ORDER BY last_seen DESC").fetchall())
+
+
+def delete_auth_session(token_hash: str) -> bool:
+    with get_conn() as conn:
+        return conn.execute("DELETE FROM auth_sessions WHERE token_hash = ?", (token_hash,)).rowcount > 0
+
+
+def delete_auth_sessions_of(user_id: str) -> int:
+    with get_conn() as conn:
+        return conn.execute("DELETE FROM auth_sessions WHERE user_id = ?", (user_id,)).rowcount

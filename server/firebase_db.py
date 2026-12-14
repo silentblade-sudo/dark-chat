@@ -46,6 +46,11 @@ ACTIVITY_FIELDS = {"id": None, "timestamp": None, "user_id": None, "user_name": 
                    "incident_reason": "", "incident_source": "", "reviewed_by_owner": False}
 ACTIVITY_WINDOW = 3000  # из облака читаем не больше стольких последних записей журнала
 CODE_FIELDS = {"code": None, "user_id": None, "user_name": "", "role": "guest", "created_at": None}
+PERSON_FIELDS = {"user_id": None, "name": "", "status": "trusted", "telegram_chat_id": "", "created_at": None,
+                 "updated_at": None}
+AUTH_SESSION_FIELDS = {"token_hash": None, "user_id": None, "role": "friend", "user_name": "", "device": "",
+                       "created_at": None, "expires_at": None, "last_seen": None}
+MEMORY_SCOPES = ("all", "trusted", "owner_only")
 PRESET_FIELDS = {"id": None, "slug": None, "name": "", "system_prompt": "", "temperature": 0.7, "top_p": 0.9,
                  "is_default": False, "is_builtin": False, "created_at": None, "updated_at": None}
 
@@ -555,7 +560,7 @@ def create_memory(category: str, content: str, priority: int = 5, pinned: bool =
     ts = now()
     item = {"id": fb.next_id("memory"), "category": category, "content": content.strip(), "priority": priority,
             "pinned": bool(pinned), "is_active": bool(is_active), "source_message_id": source_message_id,
-            "scope": scope if scope in ("all", "owner_only") else "owner_only", "created_at": ts, "updated_at": ts}
+            "scope": scope if scope in MEMORY_SCOPES else "owner_only", "created_at": ts, "updated_at": ts}
     fb.put(f"memory/{_ikey(item['id'])}", item)
     return get_memory(item["id"])  # type: ignore[return-value]
 
@@ -563,7 +568,7 @@ def create_memory(category: str, content: str, priority: int = 5, pinned: bool =
 def update_memory(item_id: int, fields: dict[str, Any]) -> Optional[dict[str, Any]]:
     allowed = {"category", "content", "priority", "pinned", "is_active", "scope"}
     data = {k: v for k, v in fields.items() if k in allowed and v is not None}
-    if data.get("scope") not in (None, "all", "owner_only"):
+    if data.get("scope") not in (None, *MEMORY_SCOPES):
         data.pop("scope")
     for k in ("pinned", "is_active"):
         if k in data:
@@ -632,7 +637,7 @@ def create_memories(items: list[dict[str, Any]]) -> int:
         patch[_ikey(iid)] = {
             "id": iid, "category": it["category"], "content": it["content"].strip(),
             "priority": int(it.get("priority", 5)), "pinned": bool(it.get("pinned")), "is_active": True,
-            "source_message_id": None, "scope": it.get("scope") if it.get("scope") in ("all", "owner_only") else "owner_only",
+            "source_message_id": None, "scope": it.get("scope") if it.get("scope") in MEMORY_SCOPES else "owner_only",
             "created_at": ts, "updated_at": ts}
     fb.patch("memory", patch)
     return len(items)
@@ -686,6 +691,75 @@ def mark_activity_reviewed(ids: Optional[list[int]] = None, incidents_only: bool
 
 
 # функции, которыми db.py подменяет SQLite-версии при заданном FIREBASE_DB_URL
+# ───────────── «свои» (/people/{user_id}) и входы устройств (/auth_sessions/{token_hash}) ─────────────
+
+def _safe_key(key: str) -> bool:
+    return bool(key) and not any(ch in key for ch in "./#$[]")
+
+
+def list_people() -> list[dict[str, Any]]:
+    items = [_fill(v, PERSON_FIELDS) for v in _dict(_fb().get("people")).values()]
+    return sorted([p for p in items if p], key=lambda p: (p["created_at"] or "", p["name"] or ""))
+
+
+def get_person(user_id: str) -> Optional[dict[str, Any]]:
+    return _fill(_fb().get(f"people/{user_id}"), PERSON_FIELDS) if _safe_key(user_id) else None
+
+
+def save_person(user_id: str, name: str, status: str = "trusted", telegram_chat_id: str = "") -> dict[str, Any]:
+    old = get_person(user_id)
+    ts = now()
+    item = {"user_id": user_id, "name": name, "status": status, "telegram_chat_id": telegram_chat_id,
+            "created_at": (old or {}).get("created_at") or ts, "updated_at": ts}
+    _fb().put(f"people/{user_id}", item)
+    return item
+
+
+def delete_person(user_id: str) -> bool:
+    if get_person(user_id) is None:
+        return False
+    delete_auth_sessions_of(user_id)
+    _fb().delete(f"people/{user_id}")
+    return True
+
+
+def create_auth_session(token_hash: str, user_id: str, role: str, user_name: str, device: str,
+                        expires_at: str) -> dict[str, Any]:
+    ts = now()
+    item = {"token_hash": token_hash, "user_id": user_id, "role": role, "user_name": user_name,
+            "device": device[:120], "created_at": ts, "expires_at": expires_at, "last_seen": ts}
+    _fb().put(f"auth_sessions/{token_hash}", item)
+    return item
+
+
+def get_auth_session(token_hash: str) -> Optional[dict[str, Any]]:
+    return _fill(_fb().get(f"auth_sessions/{token_hash}"), AUTH_SESSION_FIELDS) if _safe_key(token_hash) else None
+
+
+def touch_auth_session(token_hash: str) -> None:
+    if _safe_key(token_hash):
+        _fb().patch(f"auth_sessions/{token_hash}", {"last_seen": now()})
+
+
+def list_auth_sessions() -> list[dict[str, Any]]:
+    items = [_fill(v, AUTH_SESSION_FIELDS) for v in _dict(_fb().get("auth_sessions")).values()]
+    return sorted([s for s in items if s], key=lambda s: s["last_seen"] or "", reverse=True)
+
+
+def delete_auth_session(token_hash: str) -> bool:
+    if get_auth_session(token_hash) is None:
+        return False
+    _fb().delete(f"auth_sessions/{token_hash}")
+    return True
+
+
+def delete_auth_sessions_of(user_id: str) -> int:
+    mine = [s for s in list_auth_sessions() if s["user_id"] == user_id]
+    if mine:
+        _fb().patch("auth_sessions", {s["token_hash"]: None for s in mine})
+    return len(mine)
+
+
 PUBLIC = [
     "init_db", "list_presets", "get_preset", "get_default_preset", "create_preset", "update_preset",
     "reset_preset", "delete_preset", "list_sessions", "get_session", "create_session", "update_session",
@@ -694,4 +768,7 @@ PUBLIC = [
     "list_memory", "get_memory", "create_memory", "update_memory", "delete_memory",
     "list_access_codes", "get_access_code", "create_access_code", "delete_access_code",
     "add_activity", "list_activity", "mark_activity_reviewed", "create_memories",
+    "list_people", "get_person", "save_person", "delete_person",
+    "create_auth_session", "get_auth_session", "touch_auth_session", "list_auth_sessions",
+    "delete_auth_session", "delete_auth_sessions_of",
 ]

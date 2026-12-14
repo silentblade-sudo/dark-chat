@@ -149,7 +149,7 @@
       if (str(p.story)) lines.push(`История: ${str(p.story)}`);
       const title = `Досье: ${str(p.name)}`;
       return split(title, lines.join('\n')).map(content => ({
-        category: 'dossier', content, priority: traitor ? 8 : 7, scope: 'owner_only', auto: true,
+        category: 'dossier', content, priority: traitor ? 8 : 7, scope: 'trusted', auto: true,
         key: title, traitor,
       }));
     }).flat();

@@ -146,6 +146,23 @@ CLOUD_MODE: bool = _bool("CLOUD_MODE", False)
 ACCESS_CODE: str = os.getenv("ACCESS_CODE", "").strip()
 # ACCESS_CODE — код Командира (владельца). Коды друзей и гостей создаются в интерфейсе («Доступ и коды»).
 OWNER_NAME: str = os.getenv("OWNER_NAME", "Silent Blade").strip() or "Silent Blade"
+# Подтверждённые «свои» по умолчанию (через запятую): профили создаются при старте, если их ещё нет.
+# Имя само по себе прав не даёт — «свой» входит именным кодом или одноразовым кодом из Telegram.
+TRUSTED_NAMES: list[str] = [n.strip() for n in os.getenv("TRUSTED_NAMES", "").split(",") if n.strip()]
+# Минимум о Командире, который DARK может рассказывать «своим» (остальное о нём закрыто). Можно дополнять
+# записями памяти категории «Минимум о Командире» с видимостью «Свои».
+OWNER_BRIEF: str = os.getenv("OWNER_BRIEF", "").strip()
+
+# ── Вход с разных устройств: одноразовый код в Telegram ──
+# Бот: @BotFather → /newbot → токен. Командир и «свои» один раз пишут боту /start, Командир привязывает их чаты.
+TELEGRAM_BOT_TOKEN: str = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+OWNER_TELEGRAM_CHAT_ID: str = os.getenv("OWNER_TELEGRAM_CHAT_ID", "").strip()
+TELEGRAM_API_BASE: str = os.getenv("TELEGRAM_API_BASE", "https://api.telegram.org").strip().rstrip("/")
+TELEGRAM_PROXY: str = os.getenv("TELEGRAM_PROXY", "").strip()
+OTP_TTL: int = _int("OTP_TTL", 300)               # сколько живёт код, секунды
+OTP_MAX_ATTEMPTS: int = _int("OTP_MAX_ATTEMPTS", 5)  # неверных вводов — и код сгорает
+OTP_RESEND_SECONDS: int = _int("OTP_RESEND_SECONDS", 60)
+SESSION_DAYS: int = _int("SESSION_DAYS", 30)       # сколько живёт вход устройства
 
 # ── Нейросетевая озвучка edge-tts (работает и на Linux-сервере, без Windows SAPI) ──
 # Единственный пресет «Ласковый аниме-голос». Базовый голос — мультиязычный женский: он читает русский

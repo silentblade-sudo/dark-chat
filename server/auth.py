@@ -1,8 +1,13 @@
-"""Кто сейчас пишет DARK: Командир (ACCESS_CODE), «свой» (именной код) или гость (общий гостевой код + имя).
+"""Кто сейчас пишет DARK и что ему можно видеть.
 
-Код (и имя гостя) клиент присылает в каждом запросе заголовками X-Access-Code и X-User-Name
-(имя — в URL-кодировке). Пользователь определяется в AccessCodeGuard (server/main.py) и кладётся
-в контекстную переменную CURRENT_USER — её читают эндпоинты и сборка системного промпта.
+Роль — как человек вошёл: owner (код Командира или вход Командира через Telegram), friend (именной код или
+вход «своего» через Telegram), guest (общий гостевой код + имя, которое ничего не подтверждает).
+Уровень доступа (tier) — что ему открыто; считается на сервере при каждом запросе:
+  owner   — Командир, всё;
+  trusted — подтверждённый «свой»: профиль в people со статусом trusted и без пометки «Предатель» в досье;
+  others  — все остальные: гости, «свои» со снятым статусом, «Предатели».
+Клиент присылает X-Session-Token (вход устройства) или X-Access-Code (+ X-User-Name для гостя).
+AccessCodeGuard (server/main.py) кладёт пользователя в CURRENT_USER — его читают эндпоинты и сборка промпта.
 """
 from __future__ import annotations
 
@@ -19,15 +24,17 @@ from . import config, db
 
 ROLES = ("owner", "friend", "guest")
 ROLE_LABELS = {"owner": "Командир", "friend": "Свой", "guest": "Гость"}
+TIERS = ("owner", "trusted", "others")
+TIER_LABELS = {"owner": "Командир", "trusted": "Свой", "others": "Гость"}
 CODE_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 _CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # без похожих O/0, I/1
 
 
 def owner_user() -> dict[str, Any]:
-    return {"role": "owner", "user_id": "owner", "user_name": config.OWNER_NAME}
+    return {"role": "owner", "user_id": "owner", "user_name": config.OWNER_NAME, "tier": "owner", "traitor": False}
 
 
-ANONYMOUS = {"role": "guest", "user_id": "anonymous", "user_name": ""}
+ANONYMOUS = {"role": "guest", "user_id": "anonymous", "user_name": "", "tier": "others", "traitor": False}
 # по умолчанию — никто: права Командира даёт только AccessCodeGuard (код Командира или локальный режим без кода)
 CURRENT_USER: contextvars.ContextVar[dict[str, Any]] = contextvars.ContextVar("dark_user", default=ANONYMOUS)
 
@@ -40,10 +47,30 @@ def is_owner(user: Optional[dict[str, Any]] = None) -> bool:
     return (user or current_user()).get("role") == "owner"
 
 
+def tier(user: Optional[dict[str, Any]] = None) -> str:
+    """owner / trusted / others — что открыто собеседнику (см. docstring модуля)."""
+    user = user or current_user()
+    if user.get("role") == "owner":
+        return "owner"
+    return user.get("tier") if user.get("tier") in TIERS else "others"
+
+
+def is_trusted(user: Optional[dict[str, Any]] = None) -> bool:
+    return tier(user) in ("owner", "trusted")
+
+
 def clean_name(raw: str) -> str:
     """Имя для интерфейса и промпта: одна строка, без служебных символов, до 40 знаков."""
     name = re.sub(r"[\x00-\x1f<>\[\]{}`#*_|\\]", " ", unquote(raw or ""))
     return " ".join(name.split())[:40].strip()
+
+
+def session_token_of(scope_headers: list[tuple[bytes, bytes]]) -> Optional[str]:
+    for k, v in scope_headers:
+        if k == b"x-session-token":
+            token = v.decode("latin-1", errors="replace").strip()
+            return token if re.fullmatch(r"[A-Za-z0-9_-]{20,128}", token) else None
+    return None
 
 
 def headers_of(scope_headers: list[tuple[bytes, bytes]]) -> tuple[Optional[str], str]:
@@ -72,6 +99,8 @@ _CACHE_TTL = 30.0
 
 def invalidate_cache() -> None:
     _cache.clear()
+    _people_cache.clear()
+    _traitors_cache.clear()
 
 
 def _lookup(code: str) -> Optional[dict[str, Any]]:
@@ -90,10 +119,127 @@ def guest_id(code: str, name: str) -> str:
     return "guest-" + hashlib.sha256(f"{code}|{name.lower()}".encode()).hexdigest()[:12]
 
 
-def resolve(code: Optional[str], name: str) -> tuple[Optional[dict[str, Any]], str]:
-    """(пользователь, статус). Статус: ok | no_code | bad_code | need_name."""
+# ───────────── «свои» и «Предатели»: статус считается на сервере, а не берётся из промпта ─────────────
+
+_people_cache: dict[str, tuple[float, Optional[dict[str, Any]]]] = {}
+_traitors_cache: dict[str, tuple[float, set[str]]] = {}
+_PEOPLE_TTL = 20.0
+
+_DOSSIER_NAME = re.compile(r"^\s*Досье:\s*(.+?)\s*$", re.MULTILINE)
+# статус — отдельной строкой «Статус: Предатель…» (так пишет импорт досье) или явный флаг isTraitor: true
+_TRAITOR_MARK = re.compile(r"^\s*(статус|status)\s*:\s*(предатель|traitor)\b|\bisTraitor\W{0,4}true\b", re.I | re.M)
+
+
+def person(user_id: str) -> Optional[dict[str, Any]]:
+    hit = _people_cache.get(user_id)
+    if hit and time.monotonic() - hit[0] < _PEOPLE_TTL:
+        return hit[1]
+    rec = db.get_person(user_id)
+    _people_cache[user_id] = (time.monotonic(), rec)
+    return rec
+
+
+def traitor_names() -> set[str]:
+    """Имена из досье со статусом «Предатель» (casefold). Кэш — 20 секунд."""
+    hit = _traitors_cache.get("all")
+    if hit and time.monotonic() - hit[0] < _PEOPLE_TTL:
+        return hit[1]
+    names: set[str] = set()
+    for item in db.list_memory(category="dossier"):
+        m = _DOSSIER_NAME.search(item["content"])
+        if m and _TRAITOR_MARK.search(item["content"]):
+            names.add(m.group(1).split("·")[0].strip().casefold())
+    _traitors_cache["all"] = (time.monotonic(), names)
+    return names
+
+
+def _is_traitor(name: str) -> bool:
+    return bool(name) and name.strip().casefold() in traitor_names()
+
+
+def _with_tier(user: dict[str, Any]) -> dict[str, Any]:
+    """Уровень доступа по данным сервера: профиль «своего» и досье. Снятый статус и «Предатель» — others."""
+    if user["role"] == "owner":
+        return {**user, "tier": "owner", "traitor": False}
+    traitor = _is_traitor(user.get("user_name") or "")
+    trusted = False
+    if user["role"] == "friend":
+        rec = person(user["user_id"])
+        trusted = bool(rec and rec.get("status") == "trusted")
+    return {**user, "tier": "trusted" if trusted and not traitor else "others", "traitor": traitor}
+
+
+def ensure_person_for_friend(user_id: str, name: str) -> None:
+    """Старые именные коды выдавал сам Командир — их владельцы считаются подтверждёнными «своими»."""
+    if db.get_person(user_id) is None:
+        db.save_person(user_id, name or "Свой", "trusted")
+        _people_cache.pop(user_id, None)
+
+
+def seed_trusted_names() -> None:
+    """Профили «своих» из TRUSTED_NAMES: создаются один раз, статус потом меняет только Командир."""
+    existing = {p["name"].casefold() for p in db.list_people()}
+    for code in db.list_access_codes():  # у кого уже есть именной код — профиль заводим на его user_id
+        if code["role"] == "friend" and db.get_person(code["user_id"]) is None:
+            db.save_person(code["user_id"], code["user_name"] or "Свой", "trusted")
+            existing.add((code["user_name"] or "").casefold())
+    for name in config.TRUSTED_NAMES:
+        if name.casefold() not in existing:
+            db.save_person(new_user_id(), clean_name(name), "trusted")
+            existing.add(name.casefold())
+
+
+# ───────────────────────── входы устройств ─────────────────────────
+
+def token_hash(token: str) -> str:
+    return hashlib.sha256(("dark-session|" + token).encode()).hexdigest()
+
+
+def new_session(user: dict[str, Any], device: str) -> str:
+    """Токен входа устройства: в базе только его хэш. Срок — SESSION_DAYS."""
+    token = secrets.token_urlsafe(32)
+    expires = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(time.time() + config.SESSION_DAYS * 86400))
+    db.create_auth_session(token_hash(token), user["user_id"], user["role"], user.get("user_name") or "",
+                           device, expires)
+    return token
+
+
+_touched: dict[str, float] = {}
+
+
+def _from_session(token: str) -> Optional[dict[str, Any]]:
+    th = token_hash(token)
+    hit = _cache.get("s:" + th)
+    rec = hit[1] if hit and time.monotonic() - hit[0] < _CACHE_TTL else None
+    if rec is None:
+        rec = db.get_auth_session(th)
+        _cache["s:" + th] = (time.monotonic(), rec)
+    if not rec or (rec.get("expires_at") or "") < time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime()):
+        return None
+    if time.monotonic() - _touched.get(th, 0) > 600:  # «последний вход» — не чаще раза в 10 минут
+        _touched[th] = time.monotonic()
+        try:
+            db.touch_auth_session(th)
+        except Exception:  # noqa: BLE001 — отметка времени не должна ронять запрос
+            pass
+    if rec["role"] == "owner":
+        return owner_user()
+    p = person(rec["user_id"])
+    if not p:  # профиль удалён — вход больше не действует
+        return None
+    return {"role": "friend", "user_id": rec["user_id"], "user_name": p["name"] or rec["user_name"]}
+
+
+def resolve(code: Optional[str], name: str, session: Optional[str] = None) -> tuple[Optional[dict[str, Any]], str]:
+    """(пользователь с tier, статус). Статус: ok | no_code | bad_code | need_name | bad_session."""
     if not config.ACCESS_CODE:
         return owner_user(), "ok"  # локальный режим без кода — как раньше, один хозяин
+    if session:
+        user = _from_session(session)
+        if user:
+            return _with_tier(user), "ok"
+        if not code:
+            return None, "bad_session"
     if not code:
         return None, "no_code"
     if _same(code, config.ACCESS_CODE):
@@ -102,11 +248,12 @@ def resolve(code: Optional[str], name: str) -> tuple[Optional[dict[str, Any]], s
     if rec is None:
         return None, "bad_code"
     if rec["role"] == "friend":
-        return {"role": "friend", "user_id": rec["user_id"], "user_name": rec["user_name"] or "Свой"}, "ok"
+        ensure_person_for_friend(rec["user_id"], rec["user_name"])
+        return _with_tier({"role": "friend", "user_id": rec["user_id"], "user_name": rec["user_name"] or "Свой"}), "ok"
     if not name:
         return None, "need_name"
-    # даже «Silent Blade» с гостевым кодом остаётся гостем
-    return {"role": "guest", "user_id": guest_id(code, name), "user_name": name}, "ok"
+    # даже «Silent Blade» или «Лиора» с гостевым кодом остаётся гостем: имя прав не даёт
+    return _with_tier({"role": "guest", "user_id": guest_id(code, name), "user_name": name}), "ok"
 
 
 def new_code(prefix: str = "") -> str:

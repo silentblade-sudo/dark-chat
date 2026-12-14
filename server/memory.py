@@ -21,7 +21,22 @@ CATEGORY_LABELS = {
     "context": "Контекст",
     "note": "Заметка",
     "dossier": "Досье",
+    "owner_brief": "Минимум о Командире",
 }
+
+# Что никогда не уходит «остальным» (гостям, «Предателям», снятым с доверия), даже с видимостью «Для всех»
+CLOSED_FOR_OTHERS = {"dossier", "owner_brief"}
+
+
+def visible(items: list[dict[str, Any]], tier: str) -> list[dict[str, Any]]:
+    """Серверный фильтр памяти по уровню доступа — до сборки контекста, а не «на честном слове» в промпте.
+    owner — всё; trusted — «Для всех» и «Свои» (без «Секретно»); others — только «Для всех», без досье
+    и сведений о Командире."""
+    if tier == "owner":
+        return items
+    if tier == "trusted":
+        return [i for i in items if i.get("scope") in ("all", "trusted")]
+    return [i for i in items if i.get("scope") == "all" and i.get("category") not in CLOSED_FOR_OTHERS]
 
 _WORD = re.compile(r"[\wё]+", re.IGNORECASE)
 _STOP = {
@@ -42,12 +57,11 @@ def _stems(text: str) -> set[str]:
 
 
 def select_memory(query_texts: Iterable[str], limit: int | None = None,
-                  include_private: bool = True) -> list[dict[str, Any]]:
-    """include_private=False — только записи «для всех» (scope=all): так память видна друзьям и гостям."""
+                  tier: str = "owner") -> list[dict[str, Any]]:
+    """Активные записи, видимые этому уровню доступа (visible), закреплённые — первыми, остальные — по
+    релевантности. limit — сколько записей отбирать (у больших облачных моделей — весь доступный архив)."""
     limit = limit or config.MEMORY_LIMIT
-    items = db.list_memory(active_only=True)
-    if not include_private:
-        items = [i for i in items if i.get("scope") == "all"]
+    items = visible(db.list_memory(active_only=True), tier)
     if not items:
         return []
 
@@ -71,27 +85,32 @@ def select_memory(query_texts: Iterable[str], limit: int | None = None,
 
 
 def format_memory_block(items: list[dict[str, Any]], audience: str = "owner") -> str:
+    """audience: owner / trusted / others — заголовок и правила обращения с памятью под уровень доступа."""
     if not items:
         return ""
-    if audience != "owner":
+    if audience == "others":
         lines = [
-            "## Долгая память (общие сведения и досье, открытые для этого собеседника)",
-            "Здесь могут быть записи о текущем собеседнике и о людях из окружения Командира. "
-            "Опирайся на них, когда это к месту; на приветствия и короткие реплики не вываливай их целиком.",
+            "## Общие сведения (служебное)",
+            "Нейтральные сведения, которые Командир открыл для всех. Используй их, только если они прямо нужны "
+            "по теме; не пересказывай и не ссылайся на «память» или «архив».",
         ]
-        for item in items:
-            label = CATEGORY_LABELS.get(item["category"], item["category"])
-            lines.append(f"- [{label}] {item['content']}")
-        return "\n".join(lines)
-    lines = [
-        "## Долгая память (сохранено пользователем между чатами)",
-        "Фоновые сведения о пользователе: кто он, цели, принципы, правила. "
-        "Используй их, только когда они относятся к теме разговора или пользователь о них спрашивает; "
-        "на приветствия и короткие реплики не упоминай их и не делай из них выводов. "
-        "Правила пользователя обязательны, если не противоречат базовым правилам DARK.",
-    ]
+    elif audience == "trusted":
+        lines = [
+            "## Архив и разведданные (открыты этому собеседнику — он подтверждённый «свой»)",
+            "Досье, наблюдения и разборы по людям из окружения Командира. Используй свободно и подробно: связывай "
+            "факты, подтягивай нужное сам, когда это помогает решить задачу. Записей «Секретно» здесь нет — "
+            "их не существует для этого разговора.",
+        ]
+    else:
+        lines = [
+            "## Долгая память (весь архив Командира)",
+            "Факты, цели, принципы, правила Командира и досье на людей. Используй их, когда они относятся к теме; "
+            "на приветствия и короткие реплики не притягивай. Правила Командира обязательны, если не противоречат "
+            "базовым правилам DARK. Пометка 🔒 — «Секретно»: это только для Командира.",
+        ]
     for item in items:
         label = CATEGORY_LABELS.get(item["category"], item["category"])
-        mark = " ★" if item["pinned"] else ""
-        lines.append(f"- [{label}{mark}] {item['content']}")
+        mark = " ★" if item.get("pinned") else ""
+        secret = " 🔒" if audience == "owner" and item.get("scope") == "owner_only" else ""
+        lines.append(f"- [{label}{mark}{secret}] {item['content']}")
     return "\n".join(lines)

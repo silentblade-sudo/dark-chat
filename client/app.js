@@ -14,6 +14,7 @@ const LS = {
   lastSession: 'dark.lastSession',
   accessCode: 'dark.accessCode',
   userName: 'dark.userName',
+  session: 'dark.session', // вход этого устройства после кода из Telegram
 };
 
 const state = {
@@ -58,7 +59,9 @@ const el = {
 function authHeaders(extra = {}) {
   const code = localStorage.getItem(LS.accessCode);
   const name = localStorage.getItem(LS.userName);
+  const session = localStorage.getItem(LS.session);
   const h = { ...extra };
+  if (session) h['X-Session-Token'] = session;
   if (code) h['X-Access-Code'] = code;
   if (name) h['X-User-Name'] = encodeURIComponent(name); // имя гостя (заголовки — только латиница)
   return h;
@@ -210,8 +213,9 @@ let accessPromise = null;
 state.me = null;
 
 /** Статус входа с этим кодом (и именем гостя): {ok, require_name, role, user_name, …}. */
-async function fetchAuthStatus(code, name) {
+async function fetchAuthStatus(code, name, session = null) {
   const headers = {};
+  if (session) headers['X-Session-Token'] = session;
   if (code) headers['X-Access-Code'] = code;
   if (name) headers['X-User-Name'] = encodeURIComponent(name);
   const res = await fetch(API + '/api/auth/status', { headers });
@@ -225,12 +229,15 @@ function requireAccess(force = false) {
   accessPromise = (async () => {
     if (!force) {
       try {
-        const st = await fetchAuthStatus(localStorage.getItem(LS.accessCode), localStorage.getItem(LS.userName));
+        const st = await fetchAuthStatus(localStorage.getItem(LS.accessCode), localStorage.getItem(LS.userName),
+          localStorage.getItem(LS.session));
         if (!st.required || st.ok) { applyProfile(st); return; }
+        if (st.session_expired) localStorage.removeItem(LS.session);
       } catch { /* покажем окно */ }
     } else {
       localStorage.removeItem(LS.accessCode);
       localStorage.removeItem(LS.userName);
+      localStorage.removeItem(LS.session);
     }
     await new Promise(resolve => {
       const overlay = document.createElement('div');
@@ -250,6 +257,18 @@ function requireAccess(force = false) {
           </div>
           <div class="access-error" aria-live="polite"></div>
           <button type="submit" class="btn btn-primary access-btn">Войти</button>
+          <button type="button" class="access-alt hidden" data-mode="tg">✈ Войти кодом из Telegram</button>
+        </form>
+        <form class="dlg-card access-card tg-card hidden" role="dialog" aria-modal="true" aria-labelledby="tgTitle" autocomplete="off">
+          <div class="access-mark">✈</div>
+          <h3 id="tgTitle">Вход с этого устройства</h3>
+          <p class="dlg-text tg-step-text">Код придёт в Telegram, привязанный к профилю. Командир — «Командир», «свои» — своё имя.</p>
+          <input type="text" class="dlg-input tg-who" maxlength="40" placeholder="Кто входит" autocomplete="nickname" />
+          <input type="text" class="dlg-input tg-code hidden" maxlength="6" inputmode="numeric" pattern="[0-9]*"
+                 autocomplete="one-time-code" placeholder="Код из Telegram" />
+          <div class="access-error tg-error" aria-live="polite"></div>
+          <button type="submit" class="btn btn-primary tg-btn">Получить код</button>
+          <button type="button" class="access-alt" data-mode="code">← Вход по коду доступа</button>
         </form>`;
       const form = $('form', overlay);
       const input = $('.access-code', overlay);
@@ -259,6 +278,7 @@ function requireAccess(force = false) {
       const btn = $('.access-btn', overlay);
       let needName = false;
       const keepFocus = e => { if (!overlay.contains(e.target)) (needName ? nameInput : input).focus(); };
+      overlay.classList.add('access-stack');
       document.addEventListener('focusin', keepFocus, true);
       const showName = () => {
         needName = true;
@@ -304,6 +324,63 @@ function requireAccess(force = false) {
         }
         btn.disabled = false;
       });
+      // ── вход кодом из Telegram (если сервер его поддерживает)
+      const tgForm = $('.tg-card', overlay);
+      const tgWho = $('.tg-who', overlay), tgCode = $('.tg-code', overlay), tgBtn = $('.tg-btn', overlay);
+      const tgErr = $('.tg-error', overlay), tgText = $('.tg-step-text', overlay);
+      let tgSent = false;
+      const tgReset = () => {
+        tgSent = false; tgCode.classList.add('hidden'); tgCode.required = false; tgCode.value = '';
+        tgBtn.textContent = 'Получить код'; tgErr.textContent = ''; tgWho.disabled = false;
+      };
+      overlay.addEventListener('click', e => {
+        const alt = e.target.closest('.access-alt');
+        if (!alt) return;
+        const toTg = alt.dataset.mode === 'tg';
+        form.classList.toggle('hidden', toTg);
+        tgForm.classList.toggle('hidden', !toTg);
+        tgReset();
+        (toTg ? tgWho : input).focus();
+      });
+      fetchAuthStatus(null, null).then(st => {
+        if (st.telegram_login) $('.access-alt[data-mode="tg"]', overlay).classList.remove('hidden');
+      }).catch(() => {});
+      tgForm.addEventListener('submit', async e => {
+        e.preventDefault();
+        const who = tgWho.value.trim();
+        if (!who) return;
+        tgBtn.disabled = true; tgErr.textContent = ''; tgErr.classList.remove('ok');
+        try {
+          if (!tgSent) {
+            const res = await fetch(API + '/api/auth/otp/request', { method: 'POST',
+              headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ who }) });
+            const j = await res.json();
+            if (!res.ok) throw new Error(j.detail || `HTTP ${res.status}`);
+            tgSent = true; tgWho.disabled = true;
+            tgCode.classList.remove('hidden'); tgCode.required = true; tgCode.focus();
+            tgBtn.textContent = 'Войти';
+            tgErr.textContent = j.message; tgErr.classList.add('ok');
+          } else {
+            const res = await fetch(API + '/api/auth/otp/verify', { method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ who, code: tgCode.value.trim(), device: navigator.userAgent }) });
+            const j = await res.json();
+            if (!res.ok) throw new Error(j.detail || `HTTP ${res.status}`);
+            localStorage.setItem(LS.session, j.token);
+            localStorage.removeItem(LS.accessCode);
+            localStorage.removeItem(LS.userName);
+            document.removeEventListener('focusin', keepFocus, true);
+            overlay.remove();
+            applyProfile({ ...j, required: true });
+            resolve();
+            return;
+          }
+        } catch (ex) {
+          tgErr.textContent = ex.message || 'Сервер недоступен';
+          if (tgSent) { tgCode.select(); tgCode.classList.add('shake'); setTimeout(() => tgCode.classList.remove('shake'), 400); }
+        }
+        tgBtn.disabled = false;
+      });
       document.body.appendChild(overlay);
       input.focus();
     });
@@ -314,6 +391,7 @@ function requireAccess(force = false) {
 /* ─────────────────────── профиль и роли ─────────────────────── */
 
 const ROLE_UI = { owner: 'Командир', friend: 'Свой', guest: 'Гость' };
+const TIER_CLASS = { owner: 'owner', trusted: 'friend', others: 'guest' };
 const isOwner = () => !state.me || state.me.role === 'owner';
 
 /** Запоминает, кто вошёл, и прячет то, что доступно только Командиру. */
@@ -329,8 +407,10 @@ function applyProfile(st) {
   $('#profileAvatar').textContent = (me.user_name || '?').trim().charAt(0).toUpperCase() || '?';
   $('#profileName').textContent = me.user_name || 'Без имени';
   const badge = $('#profileRole');
-  badge.textContent = ROLE_UI[me.role] || me.role;
-  badge.className = `role-badge role-${me.role}`;
+  // уровень доступа считает сервер: «свой» со снятым статусом или «Предатель» показан как гость
+  const tier = me.tier || (me.role === 'owner' ? 'owner' : me.role === 'friend' ? 'trusted' : 'others');
+  badge.textContent = me.tier_label || ROLE_UI[me.role] || me.role;
+  badge.className = `role-badge role-${TIER_CLASS[tier] || 'guest'}`;
   $('#logoutBtn').classList.toggle('hidden', !state.authRequired);
   $('#openAccessBtn').classList.toggle('hidden', !(me.role === 'owner' && state.authRequired));
   $('#openJournalBtn').classList.toggle('hidden', !(me.role === 'owner' && state.authRequired));
@@ -338,11 +418,15 @@ function applyProfile(st) {
 }
 
 $('#logoutBtn').addEventListener('click', async () => {
-  const yes = await darkConfirm('Выйти?', 'Код доступа и имя будут забыты на этом устройстве. Чаты останутся на сервере.',
+  const yes = await darkConfirm('Выйти?', 'Вход этого устройства будет завершён, код и имя забыты. Чаты останутся на сервере.',
     { okText: 'Выйти' });
   if (!yes) return;
+  if (localStorage.getItem(LS.session)) {
+    try { await fetch(API + '/api/auth/logout', { method: 'POST', headers: authHeaders() }); } catch { /* офлайн */ }
+  }
   localStorage.removeItem(LS.accessCode);
   localStorage.removeItem(LS.userName);
+  localStorage.removeItem(LS.session);
   localStorage.removeItem(LS.lastSession);
   location.reload();
 });
@@ -489,7 +573,123 @@ async function loadCodes() {
   }
 }
 
-$('#openAccessBtn').addEventListener('click', () => { openModal('#accessModal'); closeSidebar(); loadCodes(); });
+$('#openAccessBtn').addEventListener('click', () => {
+  openModal('#accessModal'); closeSidebar(); loadCodes(); loadPeople(); loadDevices();
+});
+
+/* ─────── «свои»: подтверждение, снятие статуса, Telegram (Командир) ─────── */
+
+async function loadPeople() {
+  const list = $('#peopleList'), note = $('#tgNote');
+  try {
+    const data = await api('/api/admin/people');
+    state.people = data.people;
+    note.textContent = !data.telegram
+      ? 'Вход через Telegram выключен: задай TELEGRAM_BOT_TOKEN в .env (бот — через @BotFather).'
+      : data.owner_telegram ? 'Вход через Telegram включён. Командир получает код в свой чат и уведомление о каждом новом устройстве.'
+        : 'Бот подключён, но чат Командира не задан: впиши OWNER_TELEGRAM_CHAT_ID в .env (узнать — «Кто писал боту»).';
+    note.classList.toggle('warn', !data.telegram || !data.owner_telegram);
+    if (!data.people.length) {
+      list.innerHTML = '<div class="empty">Подтверждённых «своих» пока нет.</div>';
+      return;
+    }
+    list.innerHTML = data.people.map(p => {
+      const st = p.traitor ? ['guest', 'Предатель · по досье'] : p.status === 'trusted' ? ['friend', 'Свой ✓'] : ['guest', 'Статус снят'];
+      return `
+      <div class="code-item person-item" data-id="${escapeHtml(p.user_id)}">
+        <span class="role-badge role-${st[0]}">${st[1]}</span>
+        <span class="code-name">${escapeHtml(p.name)}</span>
+        <span class="person-meta">${p.telegram_chat_id ? `✈ ${escapeHtml(p.telegram_chat_id)}` : '✈ не привязан'}
+          · устройств: ${p.sessions}${p.codes.length ? ` · код: ${p.codes.map(escapeHtml).join(', ')}` : ''}</span>
+        <button class="tool-btn" data-act="tg" title="Привязать Telegram">✈</button>
+        <button class="tool-btn" data-act="status" title="${p.status === 'trusted' ? 'Снять статус «своего»' : 'Подтвердить снова'}">${p.status === 'trusted' ? '⛔' : '✓'}</button>
+        <button class="tool-btn code-del" data-act="delete" title="Удалить из списка">✕</button>
+      </div>`;
+    }).join('');
+  } catch (err) {
+    list.innerHTML = `<div class="empty">${escapeHtml(err.message)}</div>`;
+  }
+}
+
+async function loadDevices() {
+  const list = $('#deviceList');
+  try {
+    const items = await api('/api/admin/sessions');
+    list.innerHTML = items.length ? items.map(d => `
+      <div class="code-item" data-id="${d.id}">
+        <span class="role-badge role-${d.role === 'owner' ? 'owner' : 'friend'}">${d.role === 'owner' ? 'Командир' : 'Свой'}</span>
+        <span class="code-name">${escapeHtml(d.user_name)}${d.current ? ' · <b>это устройство</b>' : ''}</span>
+        <span class="person-meta">${escapeHtml(d.device)} · был ${fmtTime(d.last_seen)}</span>
+        <button class="tool-btn code-del" data-act="revoke" title="Завершить вход этого устройства">✕</button>
+      </div>`).join('')
+      : '<div class="empty">Входов через Telegram пока нет. Вход по коду доступа сюда не попадает.</div>';
+  } catch (err) {
+    list.innerHTML = `<div class="empty">${escapeHtml(err.message)}</div>`;
+  }
+}
+
+$('#personForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  const name = $('#personName').value.trim();
+  if (!name) return;
+  try {
+    await api('/api/admin/people', { method: 'POST', body: { name } });
+    $('#personName').value = '';
+    toast(`${name} — подтверждённый «свой». Привяжи Telegram или выдай именной код.`, 'ok');
+    loadPeople();
+  } catch (err) { toast(err.message, 'error'); }
+});
+
+$('#peopleList').addEventListener('click', async e => {
+  const btn = e.target.closest('button[data-act]');
+  if (!btn) return;
+  const id = btn.closest('.person-item').dataset.id;
+  const p = (state.people || []).find(x => x.user_id === id);
+  if (!p) return;
+  try {
+    if (btn.dataset.act === 'status') {
+      const revoke = p.status === 'trusted';
+      if (revoke && !await darkConfirm(`Снять статус «своего» с ${p.name}?`,
+        'DARK закроет для него архив и разведданные, все его устройства будут разлогинены.', { okText: 'Снять', danger: true })) return;
+      await api(`/api/admin/people/${encodeURIComponent(id)}`, { method: 'PATCH', body: { status: revoke ? 'revoked' : 'trusted' } });
+      toast(revoke ? `${p.name}: статус снят` : `${p.name} снова «свой»`, 'ok');
+    } else if (btn.dataset.act === 'delete') {
+      if (!await darkConfirm(`Удалить ${p.name} из списка?`,
+        'Профиль, его именные коды и входы устройств будут удалены. Чаты останутся.', { okText: 'Удалить', danger: true })) return;
+      await api(`/api/admin/people/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      toast(`${p.name} удалён(а) из списка`, 'ok');
+      loadCodes();
+    } else if (btn.dataset.act === 'tg') {
+      let chats = [];
+      try { chats = await api('/api/admin/telegram/chats'); } catch (err) { toast(err.message, 'error'); }
+      const guess = chats.find(c => c.name.toLowerCase().includes(p.name.toLowerCase())) || chats[0];
+      const listText = chats.length ? 'Кто недавно писал боту: ' + chats.map(c =>
+        `${c.name}${c.username ? ' @' + c.username : ''} — ${c.chat_id}`).join('; ')
+        : 'Пусть человек напишет боту /start, затем открой это окно снова.';
+      const chat = await darkPrompt(`Telegram для ${p.name}`, `chat_id, куда слать коды входа. ${listText}`,
+        p.telegram_chat_id || guess?.chat_id || '', { placeholder: 'chat_id (число), пусто — отвязать', maxLength: 32 });
+      if (chat === null) return;
+      await api(`/api/admin/people/${encodeURIComponent(id)}`, { method: 'PATCH', body: { telegram_chat_id: chat.trim() } });
+      if (chat.trim()) {
+        await api('/api/admin/telegram/test', { method: 'POST', body: { chat_id: chat.trim() } });
+        toast(`Telegram привязан: ${p.name} получил(а) проверочное сообщение`, 'ok');
+      } else toast('Telegram отвязан', 'ok');
+    }
+    loadPeople(); loadDevices();
+  } catch (err) { toast(err.message, 'error'); }
+});
+
+$('#deviceList').addEventListener('click', async e => {
+  const btn = e.target.closest('button[data-act="revoke"]');
+  if (!btn) return;
+  const item = btn.closest('.code-item');
+  if (!await darkConfirm('Завершить вход устройства?', 'На нём придётся снова войти кодом из Telegram.', { okText: 'Завершить', danger: true })) return;
+  try {
+    await api(`/api/admin/sessions/${item.dataset.id}`, { method: 'DELETE' });
+    toast('Вход завершён', 'ok');
+    loadDevices(); loadPeople();
+  } catch (err) { toast(err.message, 'error'); }
+});
 $('#codeRole').addEventListener('change', e => {
   const guest = e.target.value === 'guest';
   $('#codeName').classList.toggle('hidden', guest);
@@ -1987,6 +2187,15 @@ function updateMemCounter() {
   $('#memSave').disabled = over;
 }
 
+/** Видимость записи памяти: фильтрует сервер до того, как запись попадёт в контекст DARK. */
+const SCOPE_UI = {
+  owner_only: ['🔒', 'Секретно', 'Только Командир. Не раскрывается никому — даже «своим»'],
+  trusted: ['🤝', 'Свои', 'Командир и подтверждённые «свои»: досье, разведданные, разборы'],
+  all: ['👁', 'Для всех', 'Видят все, включая гостей, — но досье и сведения о Командире гостям не уходят никогда'],
+};
+const scopeUi = s => SCOPE_UI[s] || SCOPE_UI.owner_only;
+const nextScope = s => ({ owner_only: 'trusted', trusted: 'all', all: 'owner_only' })[s] || 'trusted';
+
 function renderMemory() {
   const list = $('#memoryList');
   if (!state.memory.length) {
@@ -1997,11 +2206,11 @@ function renderMemory() {
     <div class="mem-item ${m.is_active ? '' : 'inactive'} ${m.pinned ? 'pinned' : ''} ${m.id === state.memEditingId ? 'editing' : ''}" data-id="${m.id}">
       <div class="mem-top">
         <span class="mem-cat ${m.category}">${escapeHtml(state.categories[m.category] || m.category)}</span>
-        <span class="mem-scope ${m.scope === 'all' ? 'all' : ''}" title="${m.scope === 'all' ? 'Видна DARK в разговорах со всеми' : 'Только для Командира'}">${m.scope === 'all' ? '👁 для всех' : '🔒 личное'}</span>
+        <span class="mem-scope ${m.scope}" title="${escapeHtml(scopeUi(m.scope)[2])}">${scopeUi(m.scope)[0]} ${scopeUi(m.scope)[1]}</span>
         <span>приоритет ${m.priority}</span>
         <span>· ${fmtTime(m.updated_at)}</span>
         <span class="mem-actions owner-only">
-          <button data-act="scope" title="${m.scope === 'all' ? 'Сделать личной (только Командир)' : 'Открыть для всех (досье)'}">${m.scope === 'all' ? '🔒' : '👁'}</button>
+          <button data-act="scope" title="Видимость: ${escapeHtml(scopeUi(m.scope)[1])} → ${escapeHtml(scopeUi(nextScope(m.scope))[1])}">${scopeUi(nextScope(m.scope))[0]}</button>
           <button data-act="pin" class="${m.pinned ? 'on' : ''}" title="${m.pinned ? 'Открепить' : 'Закрепить (всегда в контексте)'}">★</button>
           <button data-act="toggle" title="${m.is_active ? 'Выключить' : 'Включить'}">${m.is_active ? '◉' : '○'}</button>
           <button data-act="edit" title="Редактировать">✎</button>
@@ -2097,8 +2306,8 @@ $('#memoryList').addEventListener('click', async e => {
         await api(`/api/memory/${id}`, { method: 'PUT', body: { pinned: !item.pinned } });
         break;
       case 'scope':
-        await api(`/api/memory/${id}`, { method: 'PUT', body: { scope: item.scope === 'all' ? 'owner_only' : 'all' } });
-        toast(item.scope === 'all' ? 'Запись теперь личная' : 'Запись открыта для всех', 'ok');
+        await api(`/api/memory/${id}`, { method: 'PUT', body: { scope: nextScope(item.scope) } });
+        toast(`Видимость: ${scopeUi(nextScope(item.scope)).slice(0, 2).join(' ')}`, 'ok');
         break;
       case 'toggle':
         await api(`/api/memory/${id}`, { method: 'PUT', body: { is_active: !item.is_active } });
@@ -2114,7 +2323,7 @@ $('#memoryList').addEventListener('click', async e => {
         $('#memPriorityVal').textContent = item.priority;
         $('#memPinned').checked = item.pinned;
         $('#memActive').checked = item.is_active;
-        $('#memScope').value = item.scope === 'all' ? 'all' : 'owner_only';
+        $('#memScope').value = SCOPE_UI[item.scope] ? item.scope : 'owner_only';
         $('#memSave').textContent = 'Обновить';
         renderMemory();
         $('#memContent').focus();
@@ -2160,12 +2369,13 @@ function memImportDialog(files, records, errors = []) {
           <label class="field"><span>Приоритет</span><select id="miPriority">${prOpts}</select></label>
           <label class="field"><span>Видимость</span><select id="miScope">
             <option value="auto">Авто — по типу данных</option>
-            <option value="owner_only">🔒 Только для Командира</option>
-            <option value="all">👁 Для всех · досье</option>
+            <option value="owner_only">🔒 Секретно — только Командир</option>
+            <option value="trusted">🤝 Свои — Командир и подтверждённые</option>
+            <option value="all">👁 Для всех (без досье)</option>
           </select></label>
         </div>
         <label class="check"><input type="checkbox" id="miSkipDup" checked /><span>Пропустить дубликаты (по имени, заголовку или тексту)</span></label>
-        <p class="mi-hint">Авто: досье предателей — приоритет 8, остальные досье — 7, «Ветвящиеся заметки» — 5 (6 с толкованием); всё «Только для Командира». Прочий JSON — категория, приоритет и видимость из формы «Новая запись».</p>
+        <p class="mi-hint">Авто: досье предателей — приоритет 8, остальные досье — 7, видимость «Свои»; «Ветвящиеся заметки» — 5 (6 с толкованием), «Секретно». Прочий JSON — категория, приоритет и видимость из формы «Новая запись».</p>
         ${fresh.length ? `<details class="mi-preview"><summary>Пример записей</summary>${fresh.slice(0, 3).map(r =>
           `<pre>${escapeHtml(r.content.length > 400 ? r.content.slice(0, 400) + '…' : r.content)}</pre>`).join('')}</details>` : ''}
         <div class="dlg-actions">

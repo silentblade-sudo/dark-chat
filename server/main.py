@@ -22,11 +22,11 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from fastapi.staticfiles import StaticFiles
 from pydantic import AfterValidator, BaseModel, Field
 
-from . import activity, attachments as att_mod, auth, config, db, llm
+from . import activity, attachments as att_mod, auth, config, db, llm, telegram
 from .attachments import Attachment, AttachmentError
-from .memory import CATEGORY_LABELS, format_memory_block, select_memory
+from .memory import CATEGORY_LABELS, format_memory_block, select_memory, visible as memory_visible
 from .speech import clean_for_speech
-from .prompts import (ANALYSIS_INSTRUCTIONS, CASUAL_INSTRUCTIONS, CHAT_SUMMARY_HEADER, CLASSIFY_SYSTEM,
+from .prompts import (TRUSTED_STYLE, ANALYSIS_INSTRUCTIONS, CASUAL_INSTRUCTIONS, CHAT_SUMMARY_HEADER, CLASSIFY_SYSTEM,
                       COMPACT_SYSTEM, CONFLICT_INSTRUCTIONS, CORE_RULES, GEMINI_RULES, STYLE_REMINDER, SUMMARIZE_SYSTEM,
                       build_analysis_message, capabilities_block, interlocutor_block, looks_like_conversation)
 
@@ -37,6 +37,8 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(na
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     db.init_db()
+    if config.ACCESS_CODE:
+        auth.seed_trusted_names()  # профили «своих» из TRUSTED_NAMES и старых именных кодов
     log.info("БД: %s | Ollama: %s | модель по умолчанию: %s | Gemini: %s | код доступа: %s",
              config.DB_PATH, "выключена (CLOUD_MODE)" if config.CLOUD_MODE else config.OLLAMA_URL,
              llm.default_model(), ", ".join(f"{m['name']} ({m['provider']})" for m in llm.cloud_models()) or "выключено",
@@ -52,7 +54,7 @@ class AccessCodeGuard:
     Все /api/... (кроме /api/auth/status) требуют кода. Подбор тормозится: после 8 неверных
     попыток с одного IP за 10 минут — пауза 10 минут."""
 
-    PUBLIC = {"/api/auth/status"}
+    PUBLIC = {"/api/auth/status", "/api/auth/otp/request", "/api/auth/otp/verify"}
     WINDOW, MAX_FAILS = 600.0, 8
 
     def __init__(self, app: Any) -> None:
@@ -90,12 +92,15 @@ class AccessCodeGuard:
                                 status_code=429)
             return await resp(scope, receive, send)
         code, name = auth.headers_of(scope.get("headers") or [])
-        user, status = auth.resolve(code, name)
+        session = auth.session_token_of(scope.get("headers") or [])
+        user, status = auth.resolve(code, name, session)
         if user is None:
-            if status == "bad_code":
+            if status in ("bad_code", "bad_session"):
                 self.record_fail(ip)
             body = ({"detail": "Назови себя, чтобы войти по гостевому коду", "auth_required": True,
                      "require_name": True} if status == "need_name"
+                    else {"detail": "Вход устройства истёк или отозван — войди заново", "auth_required": True,
+                          "session_expired": True} if status == "bad_session"
                     else {"detail": "Нужен код доступа", "auth_required": True})
             return await JSONResponse(body, status_code=401)(scope, receive, send)
         token = auth.CURRENT_USER.set(user)  # видно эндпоинтам и сборке промпта (в т.ч. внутри SSE-стрима)
@@ -169,8 +174,8 @@ class MemoryIn(BaseModel):
     pinned: bool = False
     is_active: bool = True
     source_message_id: Optional[int] = None
-    # all — общая память и досье (видно DARK со всеми); owner_only — личное Командира
-    scope: Literal["all", "owner_only"] = "owner_only"
+    # all — общие сведения (видят все, кроме досье); trusted — «свои»; owner_only — «Секретно», только Командир
+    scope: Literal["all", "trusted", "owner_only"] = "owner_only"
 
 
 class MemoryUpdate(BaseModel):
@@ -179,7 +184,7 @@ class MemoryUpdate(BaseModel):
     priority: Optional[int] = Field(None, ge=1, le=10)
     pinned: Optional[bool] = None
     is_active: Optional[bool] = None
-    scope: Optional[Literal["all", "owner_only"]] = None
+    scope: Optional[Literal["all", "trusted", "owner_only"]] = None
 
 
 class AccessCodeIn(BaseModel):
@@ -223,18 +228,96 @@ async def auth_status(request: Request) -> dict[str, Any]:
     if not config.ACCESS_CODE:
         user = auth.owner_user()
         return {"required": False, "ok": True, "authenticated": True, "require_name": False, **user,
-                "role_label": auth.ROLE_LABELS["owner"]}
+                "role_label": auth.ROLE_LABELS["owner"], "tier_label": auth.TIER_LABELS["owner"],
+                "telegram_login": False}
     code, name = auth.headers_of(request.scope.get("headers") or [])
-    user, status = auth.resolve(code, name)
-    if status == "bad_code":
+    session = auth.session_token_of(request.scope.get("headers") or [])
+    user, status = auth.resolve(code, name, session)
+    if status in ("bad_code", "bad_session"):
         _guard_instance_fail(request)
         if _guard_blocked(request):
             raise HTTPException(429, "Слишком много неверных попыток ввода кода. Подожди 10 минут.")
     if user is None:
         return {"required": True, "ok": False, "authenticated": False, "require_name": status == "need_name",
-                "role": None, "user_id": None, "user_name": None}
+                "session_expired": status == "bad_session", "role": None, "user_id": None, "user_name": None,
+                "telegram_login": telegram.enabled()}
     return {"required": True, "ok": True, "authenticated": True, "require_name": False, **user,
-            "role_label": auth.ROLE_LABELS[user["role"]]}
+            "role_label": auth.ROLE_LABELS[user["role"]], "tier_label": auth.TIER_LABELS[auth.tier(user)],
+            "via_session": bool(session and auth.session_token_of(request.scope.get("headers") or [])
+                                and not code), "telegram_login": telegram.enabled()}
+
+
+# ───────────────────────── вход с другого устройства: код из Telegram ─────────────────────────
+
+class OtpRequestIn(BaseModel):
+    who: str = Field(min_length=1, max_length=40)
+
+
+class OtpVerifyIn(BaseModel):
+    who: str = Field(min_length=1, max_length=40)
+    code: str = Field(min_length=4, max_length=12)
+    device: str = Field("", max_length=200)
+
+
+OTP_SENT = "Если профиль привязан к Telegram, код уже отправлен. Он действует несколько минут."
+
+
+@app.post("/api/auth/otp/request")
+async def otp_request(body: OtpRequestIn, request: Request) -> dict[str, Any]:
+    """Публичный: отправить одноразовый код в привязанный Telegram. Ответ одинаковый для любого имени —
+    по нему нельзя узнать, есть ли такой профиль."""
+    if not config.ACCESS_CODE or not telegram.enabled():
+        raise HTTPException(400, "Вход через Telegram не настроен на сервере")
+    if _guard_blocked(request):
+        raise HTTPException(429, "Слишком много попыток. Подожди 10 минут.")
+    ok, why = await telegram.request_code(auth.clean_name(body.who))
+    if not ok:
+        log.info("Код входа не отправлен (%s)", why)
+        if why == "профиль не найден или Telegram не привязан":
+            _guard_instance_fail(request)  # перебор имён тормозим так же, как перебор кодов
+    return {"ok": True, "message": OTP_SENT}
+
+
+@app.post("/api/auth/otp/verify")
+async def otp_verify(body: OtpVerifyIn, request: Request) -> dict[str, Any]:
+    """Публичный: проверить код и выдать токен входа этого устройства (X-Session-Token)."""
+    if not config.ACCESS_CODE or not telegram.enabled():
+        raise HTTPException(400, "Вход через Telegram не настроен на сервере")
+    if _guard_blocked(request):
+        raise HTTPException(429, "Слишком много неверных попыток. Подожди 10 минут.")
+    prof = telegram.verify_code(auth.clean_name(body.who), body.code)
+    if prof is None:
+        _guard_instance_fail(request)
+        raise HTTPException(401, "Код неверный или истёк — запроси новый")
+    user = auth.owner_user() if prof["role"] == "owner" else {
+        "role": "friend", "user_id": prof["user_id"], "user_name": prof["user_name"]}
+    device = (body.device or request.headers.get("user-agent") or "")[:200]
+    token = auth.new_session(user, device)
+    if prof["role"] == "owner":  # Командира предупреждаем о каждом новом устройстве
+        await telegram.send(config.OWNER_TELEGRAM_CHAT_ID, "DARK · новый вход Командира с устройства: "
+                            f"{_device_label(device)}. Если это не ты — отзови вход в «Доступ и коды».")
+    full = auth._with_tier(user)
+    return {"ok": True, "token": token, **full, "role_label": auth.ROLE_LABELS[full["role"]],
+            "tier_label": auth.TIER_LABELS[auth.tier(full)]}
+
+
+def _device_label(ua: str) -> str:
+    ua = ua or ""
+    os_ = next((n for k, n in (("Android", "Android"), ("iPhone", "iPhone"), ("iPad", "iPad"), ("Windows", "Windows"),
+                               ("Mac OS", "macOS"), ("Linux", "Linux")) if k in ua), "устройство")
+    br = next((n for k, n in (("Edg/", "Edge"), ("OPR/", "Opera"), ("YaBrowser", "Яндекс"), ("Firefox", "Firefox"),
+                               ("Chrome", "Chrome"), ("Safari", "Safari")) if k in ua), "браузер")
+    return f"{os_} · {br}"
+
+
+@app.post("/api/auth/logout")
+async def logout(request: Request) -> dict[str, bool]:
+    """Выход этого устройства: токен входа удаляется на сервере."""
+    token = auth.session_token_of(request.scope.get("headers") or [])
+    if token:
+        db.delete_auth_session(auth.token_hash(token))
+        auth.invalidate_cache()
+    return {"ok": True}
 
 
 _status_fails: dict[str, list[float]] = {}
@@ -390,7 +473,7 @@ class MemoryImportItem(BaseModel):
     content: MemoryText
     priority: int = Field(5, ge=1, le=10)
     pinned: bool = False
-    scope: Literal["all", "owner_only"] = "owner_only"
+    scope: Literal["all", "trusted", "owner_only"] = "owner_only"
 
 
 class MemoryImportIn(BaseModel):
@@ -493,13 +576,157 @@ async def admin_codes_create(body: AccessCodeIn) -> dict[str, Any]:
         # новый код для того же друга сохраняет его чаты: берём прежний user_id
         same = next((c for c in db.list_access_codes()
                      if c["role"] == "friend" and c["user_name"].casefold() == name.casefold()), None)
-        user_id = same["user_id"] if same else auth.new_user_id()
+        # код для уже подтверждённого «своего» (например, из TRUSTED_NAMES) привязываем к его профилю
+        prof = next((p for p in db.list_people() if p["name"].casefold() == name.casefold()), None)
+        user_id = same["user_id"] if same else (prof["user_id"] if prof else auth.new_user_id())
     try:
         item = db.create_access_code(code, user_id, name or "Гость", body.role)
     except sqlite3.IntegrityError:
         raise HTTPException(409, "Такой код уже существует")
+    if body.role == "friend":
+        auth.ensure_person_for_friend(user_id, name)  # именной код выдаёт Командир — значит, «свой»
     auth.invalidate_cache()
     return item
+
+
+# ───────────── «свои»: подтверждение, снятие статуса, Telegram, входы устройств (только Командир) ─────────────
+
+class PersonIn(BaseModel):
+    name: str = Field(min_length=1, max_length=40)
+    telegram_chat_id: str = Field("", max_length=32)
+
+
+class PersonUpdate(BaseModel):
+    name: Optional[str] = Field(None, min_length=1, max_length=40)
+    status: Optional[Literal["trusted", "revoked"]] = None
+    telegram_chat_id: Optional[str] = Field(None, max_length=32)
+
+
+_CHAT_ID_RE = re.compile(r"^-?\d{3,20}$")
+
+
+def _chat_id(raw: Optional[str]) -> str:
+    value = (raw or "").strip()
+    if value and not _CHAT_ID_RE.match(value):
+        raise HTTPException(422, "chat_id Telegram — число (его видно в списке «Кто писал боту»)")
+    return value
+
+
+def _people_view() -> list[dict[str, Any]]:
+    sessions = db.list_auth_sessions()
+    codes = db.list_access_codes()
+    traitors = auth.traitor_names()
+    out = []
+    for p in db.list_people():
+        out.append({**p,
+                    "sessions": sum(1 for x in sessions if x["user_id"] == p["user_id"]),
+                    "codes": [c["code"] for c in codes if c["user_id"] == p["user_id"]],
+                    "traitor": p["name"].casefold() in traitors,
+                    "tier": "trusted" if p["status"] == "trusted" and p["name"].casefold() not in traitors
+                    else "others"})
+    return out
+
+
+@app.get("/api/admin/people")
+async def admin_people() -> dict[str, Any]:
+    _require_owner()
+    return {"people": _people_view(), "telegram": telegram.enabled(),
+            "owner_telegram": bool(config.OWNER_TELEGRAM_CHAT_ID)}
+
+
+@app.post("/api/admin/people", status_code=201)
+async def admin_people_create(body: PersonIn) -> dict[str, Any]:
+    """Подтвердить нового человека: он становится «своим» (вход — именной код или код из Telegram)."""
+    _require_owner()
+    name = auth.clean_name(body.name)
+    if not name:
+        raise HTTPException(422, "Нужно имя")
+    if name.casefold() == config.OWNER_NAME.casefold():
+        raise HTTPException(422, "Это имя Командира")
+    if any(p["name"].casefold() == name.casefold() for p in db.list_people()):
+        raise HTTPException(409, "Такой человек уже есть в списке — измени его статус")
+    # если у человека уже был именной код — профиль на тот же user_id, чтобы сохранились его чаты
+    same = next((c for c in db.list_access_codes()
+                 if c["role"] == "friend" and c["user_name"].casefold() == name.casefold()), None)
+    person = db.save_person(same["user_id"] if same else auth.new_user_id(), name, "trusted", _chat_id(body.telegram_chat_id))
+    auth.invalidate_cache()
+    return person
+
+
+@app.patch("/api/admin/people/{user_id}")
+async def admin_people_update(user_id: str, body: PersonUpdate) -> dict[str, Any]:
+    """Подтвердить / снять статус «своего», переименовать, привязать Telegram. Снятие статуса сразу
+    закрывает доступ и разлогинивает все его устройства."""
+    _require_owner()
+    cur = db.get_person(user_id)
+    if not cur:
+        raise HTTPException(404, "Человек не найден")
+    name = auth.clean_name(body.name) if body.name is not None else cur["name"]
+    status = body.status or cur["status"]
+    chat = _chat_id(body.telegram_chat_id) if body.telegram_chat_id is not None else cur["telegram_chat_id"]
+    person = db.save_person(user_id, name or cur["name"], status, chat)
+    if status == "revoked" or (body.telegram_chat_id is not None and chat != cur["telegram_chat_id"]):
+        db.delete_auth_sessions_of(user_id)
+    auth.invalidate_cache()
+    return person
+
+
+@app.delete("/api/admin/people/{user_id}")
+async def admin_people_delete(user_id: str) -> dict[str, bool]:
+    _require_owner()
+    for c in db.list_access_codes():  # именные коды удалённого человека тоже перестают работать
+        if c["role"] == "friend" and c["user_id"] == user_id:
+            db.delete_access_code(c["code"])
+    if not db.delete_person(user_id):
+        raise HTTPException(404, "Человек не найден")
+    auth.invalidate_cache()
+    return {"ok": True}
+
+
+@app.get("/api/admin/telegram/chats")
+async def admin_telegram_chats() -> list[dict[str, Any]]:
+    """Кто недавно писал боту /start — чтобы привязать чат к профилю «своего»."""
+    _require_owner()
+    if not telegram.enabled():
+        raise HTTPException(400, "Задай TELEGRAM_BOT_TOKEN в .env")
+    return await telegram.recent_chats()
+
+
+class TelegramTestIn(BaseModel):
+    chat_id: str = Field(min_length=1, max_length=32)
+
+
+@app.post("/api/admin/telegram/test")
+async def admin_telegram_test(body: TelegramTestIn) -> dict[str, Any]:
+    _require_owner()
+    ok, why = await telegram.send(_chat_id(body.chat_id), "DARK · проверка связи: этот чат привязан ко входу.")
+    if not ok:
+        raise HTTPException(502, f"Telegram: {why}")
+    return {"ok": True}
+
+
+@app.get("/api/admin/sessions")
+async def admin_sessions(request: Request) -> list[dict[str, Any]]:
+    """Входы устройств: кто, с чего, когда. Токены не отдаём — только короткий id для отзыва."""
+    _require_owner()
+    mine = auth.session_token_of(request.scope.get("headers") or [])
+    mine_hash = auth.token_hash(mine) if mine else ""
+    return [{"id": x["token_hash"][:16], "user_id": x["user_id"], "role": x["role"], "user_name": x["user_name"],
+             "device": _device_label(x["device"]), "created_at": x["created_at"], "last_seen": x["last_seen"],
+             "expires_at": x["expires_at"], "current": x["token_hash"] == mine_hash}
+            for x in db.list_auth_sessions()]
+
+
+@app.delete("/api/admin/sessions/{sid}")
+async def admin_sessions_delete(sid: str) -> dict[str, bool]:
+    _require_owner()
+    if not re.fullmatch(r"[0-9a-f]{16}", sid):
+        raise HTTPException(404, "Вход не найден")
+    hit = next((x for x in db.list_auth_sessions() if x["token_hash"].startswith(sid)), None)
+    if not hit or not db.delete_auth_session(hit["token_hash"]):
+        raise HTTPException(404, "Вход не найден")
+    auth.invalidate_cache()
+    return {"ok": True}
 
 
 @app.delete("/api/admin/codes/{code}")
@@ -656,9 +883,8 @@ async def memory_list(
     active_only: bool = Query(False),
 ) -> list[dict[str, Any]]:
     items = db.list_memory(q=q or None, category=category or None, active_only=active_only)
-    if not auth.is_owner():  # личные записи Командира друзьям и гостям не показываем
-        items = [i for i in items if i.get("scope") == "all"]
-    return items
+    # тот же серверный фильтр, что и для контекста модели: «своим» — без «Секретно», остальным — только общее
+    return memory_visible(items, auth.tier())
 
 
 @app.post("/api/memory", status_code=201)
@@ -700,11 +926,11 @@ async def memory_delete(item_id: int) -> dict[str, bool]:
 @app.get("/api/memory/preview")
 async def memory_preview(q: str = "", model: Optional[str] = None) -> dict[str, Any]:
     """Что именно попадёт в системный контекст для запроса q (с бюджетом памяти этой модели)."""
-    owner = auth.is_owner()
+    tier = auth.tier()
     budget = _memory_budget(model)
-    items = _fit_memory(select_memory([q], include_private=owner), budget)
-    return {"count": len(items), "budget_tokens": budget,
-            "block": format_memory_block(items, "owner" if owner else "guest")}
+    items = _fit_memory(select_memory([q], limit=_memory_limit(model), tier=tier), budget)
+    return {"count": len(items), "budget_tokens": budget, "tier": tier,
+            "block": format_memory_block(items, tier)}
 
 
 # ───────────────────────── чат и разбор ─────────────────────────
@@ -759,9 +985,13 @@ def _build_system(preset: dict[str, Any], query_texts: list[str], use_memory: bo
                   model: Optional[str] = None) -> tuple[str, int]:
     user = auth.current_user()
     owner = auth.is_owner(user)
-    # кто сейчас пишет и протокол лояльности — сразу после базовых правил DARK
-    parts = [preset["system_prompt"].strip(), CORE_RULES.strip(), interlocutor_block(user, config.OWNER_NAME),
-             capabilities_block(owner, bool(model) and llm.supports_images(model or ""))]
+    tier = auth.tier(user)  # owner / trusted / others — посчитан сервером при входе, а не взят из чата
+    trusted_names = frozenset(p["name"].casefold() for p in db.list_people() if p["status"] == "trusted") \
+        if tier == "others" else frozenset()
+    # кто сейчас пишет, что ему открыто и протоколы — сразу после базовых правил DARK
+    parts = [preset["system_prompt"].strip(), CORE_RULES.strip(),
+             interlocutor_block(user, config.OWNER_NAME, config.OWNER_BRIEF, trusted_names),
+             capabilities_block(tier, bool(model) and llm.supports_images(model or ""))]
     if chat_context:
         # сводка начала чата меняется редко — ставим её до переменной части (память/инструкции)
         parts.append(chat_context.strip())
@@ -769,11 +999,12 @@ def _build_system(preset: dict[str, Any], query_texts: list[str], use_memory: bo
     if use_memory:
         # имя собеседника тоже запрос: досье на него поднимется из памяти
         queries = list(query_texts) + ([user["user_name"]] if not owner and user.get("user_name") else [])
-        items = select_memory(queries, include_private=owner)  # личное Командира — только Командиру
+        # видимость — серверный фильтр по уровню доступа; у больших моделей — весь доступный архив
+        items = select_memory(queries, limit=_memory_limit(model), tier=tier)
         # длинные записи не должны вытеснить историю и файлы: у блока памяти свой бюджет в окне модели
         items = _fit_memory(items, _memory_budget(model))
         mem_count = len(items)
-        block = format_memory_block(items, "owner" if owner else "guest")
+        block = format_memory_block(items, tier)
         if block:
             parts.append(block)
     if owner and auth.current_user() is user and config.ACCESS_CODE:
@@ -786,9 +1017,17 @@ def _build_system(preset: dict[str, Any], query_texts: list[str], use_memory: bo
     if model and llm.is_cloud(model):
         # облачная модель любит тон «вежливого психолога» — жёстко держим стиль DARK
         parts.append(GEMINI_RULES.strip())
+    if tier == "trusted":
+        parts.append(TRUSTED_STYLE)
     # малые модели (3b) лучше держат правило, стоящее последним
     parts.append(STYLE_REMINDER)
     return "\n\n".join(parts), mem_count
+
+
+def _memory_limit(model: Optional[str]) -> Optional[int]:
+    """Сколько записей памяти отбирать: у больших облачных моделей — весь доступный архив
+    (дальше его ограничивает только бюджет токенов), у малой локальной — MEMORY_LIMIT самых нужных."""
+    return 5000 if llm.context_window(model or llm.default_model()) >= 32000 else None
 
 
 def _memory_budget(model: Optional[str]) -> int:
@@ -1384,7 +1623,7 @@ async def import_chats(body: ImportRequest) -> dict[str, Any]:
                 priority = 5
             db.create_memory(category, content, priority=priority,
                              pinned=bool(m.get("pinned")), is_active=m.get("is_active", True) is not False,
-                             scope="all" if m.get("scope") == "all" else "owner_only")
+                             scope=m.get("scope") if m.get("scope") in db.MEMORY_SCOPES else "owner_only")
             existing.add((category, content))
             added_memory += 1
     return {"chats": imported, "imported_chats": len(imported), "imported_messages": messages_total,
