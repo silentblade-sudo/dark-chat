@@ -3,14 +3,19 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import sqlite3
+import tempfile
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Iterator, Optional
 
 from . import config
 from .prompts import DEFAULT_PRESETS, LEGACY_SLUGS, PREVIOUS_PROMPT_HASHES
+
+log = logging.getLogger("dark_chat.db")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS presets (
@@ -166,8 +171,45 @@ def _bools(item: Optional[dict[str, Any]], *keys: str) -> Optional[dict[str, Any
 
 # ───────────────────────── init ─────────────────────────
 
+def _writable_dir(path: Path) -> Optional[str]:
+    """Создаёт каталог и проверяет запись. None — всё в порядке, иначе текст ошибки."""
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        probe = path / f".write-test-{uuid.uuid4().hex[:8]}"
+        probe.write_bytes(b"ok")
+        probe.unlink()
+        return None
+    except OSError as e:
+        return f"{type(e).__name__}: {e}"
+
+
+def _prepare_db_path() -> None:
+    """Проверяет DB_PATH до первого подключения. Если каталог недоступен для записи (диск не подключён,
+    нет прав, опечатка в пути) — громко пишет в лог и переносит базу во временный каталог, чтобы сервис
+    поднялся. Данные там НЕ переживут перезапуск — это аварийный режим, а не норма."""
+    target = config.DB_PATH
+    err = _writable_dir(target.parent)
+    if err is None:
+        return
+    fallback = Path(tempfile.gettempdir()) / "dark-chat" / target.name
+    log.error("SQLite: каталог %s недоступен (%s). Проверь DB_PATH и подключение диска. "
+              "Временно использую %s — чаты и память пропадут при перезапуске. "
+              "Для постоянного хранения на Render: FIREBASE_DB_URL или постоянный диск с DB_PATH.",
+              target.parent, err, fallback)
+    fb_err = _writable_dir(fallback.parent)
+    if fb_err is not None:
+        raise RuntimeError(f"SQLite: нет доступного для записи каталога ни в DB_PATH ({target.parent}: {err}), "
+                           f"ни во временном ({fallback.parent}: {fb_err})")
+    config.DB_PATH = fallback
+    global DB_FALLBACK
+    DB_FALLBACK = f"{target} недоступен ({err}); временная база: {fallback}"
+
+
+DB_FALLBACK = ""  # непусто — база работает во временном каталоге (видно в /api/health)
+
+
 def init_db() -> None:
-    config.DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    _prepare_db_path()
     with get_conn() as conn:
         conn.execute("PRAGMA journal_mode = WAL")
         conn.executescript(SCHEMA)
@@ -694,16 +736,6 @@ def mark_activity_reviewed(ids: Optional[list[int]] = None, incidents_only: bool
         return conn.execute(sql, args).rowcount
 
 
-# ───────────────────────── выбор хранилища ─────────────────────────
-# FIREBASE_DB_URL задан → все функции выше подменяются версиями для Firebase Realtime Database
-# (те же сигнатуры и форматы). Не задан → остаётся локальный SQLite, как раньше.
-STORAGE = "sqlite"
-if config.FIREBASE_DB_URL:
-    from . import firebase_db as _firebase
-
-    for _name in _firebase.PUBLIC:
-        globals()[_name] = getattr(_firebase, _name)
-    STORAGE = "firebase"
 
 
 # ───────────────────────── «свои» (профили) и входы устройств ─────────────────────────
@@ -769,3 +801,19 @@ def delete_auth_session(token_hash: str) -> bool:
 def delete_auth_sessions_of(user_id: str) -> int:
     with get_conn() as conn:
         return conn.execute("DELETE FROM auth_sessions WHERE user_id = ?", (user_id,)).rowcount
+
+
+# ───────────────────────── выбор хранилища ─────────────────────────
+# Блок ОБЯЗАТЕЛЬНО последний в файле: всё, что определено ниже него, перекрыло бы версии для Firebase.
+# FIREBASE_DB_URL задан → функции из firebase_db.PUBLIC подменяют SQLite-версии (те же сигнатуры и форматы).
+# Не задан → локальный SQLite (DB_PATH).
+STORAGE = "sqlite"
+if config.FIREBASE_DB_URL:
+    from . import firebase_db as _firebase
+
+    for _name in _firebase.PUBLIC:
+        globals()[_name] = getattr(_firebase, _name)
+    _leaks = [n for n in _firebase.PUBLIC if getattr(globals()[n], "__module__", "") != _firebase.__name__]
+    if _leaks:  # защита от повторения: функция хранилища в режиме Firebase не должна ходить в SQLite
+        raise RuntimeError(f"db.py: в режиме Firebase остались SQLite-функции: {', '.join(_leaks)}")
+    STORAGE = "firebase"

@@ -53,3 +53,6 @@ services:
     #   mountPath: /var/data
     #   sizeGB: 1
     # и переменная DB_PATH=/var/data/dark_chat.db
+    # Бесплатный вариант без потери данных: FIREBASE_DB_URL + FIREBASE_SERVICE_ACCOUNT_JSON (Firebase RTDB).
+    # Если DB_PATH указывает на недоступный каталог, сервер не падает: пишет ошибку в лог и временно
+    # работает с базой во временном каталоге (/api/health → storage_warning).

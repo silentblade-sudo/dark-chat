@@ -36,9 +36,20 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(na
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    db.init_db()
+    try:
+        db.init_db()
+    except Exception:
+        log.exception("Хранилище не запустилось (%s). SQLite: проверь DB_PATH и права на каталог; "
+                      "Firebase: FIREBASE_DB_URL и FIREBASE_SERVICE_ACCOUNT_JSON.",
+                      "Firebase" if db.STORAGE == "firebase" else f"SQLite {config.DB_PATH}")
+        raise
     if config.ACCESS_CODE:
-        auth.seed_trusted_names()  # профили «своих» из TRUSTED_NAMES и старых именных кодов
+        try:
+            auth.seed_trusted_names()  # профили «своих» из TRUSTED_NAMES и старых именных кодов
+        except Exception:  # не критично для запуска: профили можно добавить в «Доступ и коды»
+            log.exception("Не удалось создать профили «своих» из TRUSTED_NAMES — сервис продолжает работу")
+    log.info("Хранилище: %s", "Firebase" if db.STORAGE == "firebase" else f"SQLite {config.DB_PATH}"
+             + (" (АВАРИЙНО, временный каталог)" if db.DB_FALLBACK else ""))
     log.info("БД: %s | Ollama: %s | модель по умолчанию: %s | Gemini: %s | код доступа: %s",
              config.DB_PATH, "выключена (CLOUD_MODE)" if config.CLOUD_MODE else config.OLLAMA_URL,
              llm.default_model(), ", ".join(f"{m['name']} ({m['provider']})" for m in llm.cloud_models()) or "выключено",
@@ -351,7 +362,8 @@ async def health() -> dict[str, Any]:
                 ollama_ok = r.status_code == 200
         except httpx.HTTPError:
             pass
-    return {"status": "ok", "cloud_mode": config.CLOUD_MODE, "ollama": ollama_ok,
+    return {"status": "ok", "storage": db.STORAGE, **({"storage_warning": db.DB_FALLBACK} if db.DB_FALLBACK else {}),
+            "cloud_mode": config.CLOUD_MODE, "ollama": ollama_ok,
             "gemini": llm.gemini_enabled(), "access_code": bool(config.ACCESS_CODE),
             "providers": (["gemini"] if llm.gemini_enabled() else []) + [p.id for p in llm.compat_providers()],
             "memory_max_chars": config.MEMORY_MAX_CHARS}
