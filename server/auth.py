@@ -1,12 +1,15 @@
 """Кто сейчас пишет DARK и что ему можно видеть.
 
-Роль — как человек вошёл: owner (код Командира или вход Командира через Telegram), friend (именной код или
+Роль — как человек вошёл: owner (ТОЛЬКО вход Командира кодом из Telegram, либо локальный режим без ACCESS_CODE),
+friend (именной код или
 вход «своего» через Telegram), guest (общий гостевой код + имя, которое ничего не подтверждает).
 Уровень доступа (tier) — что ему открыто; считается на сервере при каждом запросе:
   owner   — Командир, всё;
   trusted — подтверждённый «свой»: профиль в people со статусом trusted и без пометки «Предатель» в досье;
   others  — все остальные: гости, «свои» со снятым статусом, «Предатели».
 Клиент присылает X-Session-Token (вход устройства) или X-Access-Code (+ X-User-Name для гостя).
+ACCESS_CODE включает закрытый режим, но сам по себе прав Командира НЕ даёт: в форме входа он отклоняется.
+Сессия устройства хранит role и user_id в базе — заголовки и текст чата их не меняют.
 AccessCodeGuard (server/main.py) кладёт пользователя в CURRENT_USER — его читают эндпоинты и сборка промпта.
 """
 from __future__ import annotations
@@ -35,7 +38,7 @@ def owner_user() -> dict[str, Any]:
 
 
 ANONYMOUS = {"role": "guest", "user_id": "anonymous", "user_name": "", "tier": "others", "traitor": False}
-# по умолчанию — никто: права Командира даёт только AccessCodeGuard (код Командира или локальный режим без кода)
+# по умолчанию — никто: права Командира даёт только AccessCodeGuard (вход по Telegram или локальный режим без кода)
 CURRENT_USER: contextvars.ContextVar[dict[str, Any]] = contextvars.ContextVar("dark_user", default=ANONYMOUS)
 
 
@@ -243,7 +246,8 @@ def resolve(code: Optional[str], name: str, session: Optional[str] = None) -> tu
     if not code:
         return None, "no_code"
     if _same(code, config.ACCESS_CODE):
-        return owner_user(), "ok"
+        # Командир входит только одноразовым кодом из Telegram — статический код прав не даёт
+        return None, "bad_code"
     rec = _lookup(code)
     if rec is None:
         return None, "bad_code"
@@ -256,11 +260,70 @@ def resolve(code: Optional[str], name: str, session: Optional[str] = None) -> tu
     return _with_tier({"role": "guest", "user_id": guest_id(code, name), "user_name": name}), "ok"
 
 
+NEW_CODE_LEN = 16  # 16 символов из 32 — 80 бит: перебором не подобрать
+
+
 def new_code(prefix: str = "") -> str:
-    body = "".join(secrets.choice(_CODE_ALPHABET) for _ in range(8))
+    """Криптостойкий код доступа: secrets, буквы и цифры, тело — 16 символов (+ необязательный префикс)."""
+    body = "".join(secrets.choice(_CODE_ALPHABET) for _ in range(NEW_CODE_LEN))
     prefix = re.sub(r"[^A-Za-z0-9]", "", prefix)[:8].upper()
     return f"{prefix}-{body}" if prefix else body
 
 
 def new_user_id() -> str:
     return "u-" + secrets.token_hex(5)
+
+
+# ───────────────────────── защита от перебора ─────────────────────────
+
+def client_ip(headers: list[tuple[bytes, bytes]], client: Any) -> str:
+    """IP для ограничения попыток. Заголовок берётся только если ему можно верить (CLIENT_IP_HEADER):
+    на Render перед сервисом стоит Cloudflare, он сам ставит True-Client-IP / CF-Connecting-IP.
+    Левую часть X-Forwarded-For не используем никогда: её присылает клиент — подменой можно было бы
+    обойти блокировку. Без доверенного заголовка — адрес TCP-соединения."""
+    names = [n.encode() for n in config.CLIENT_IP_HEADERS]
+    if names:
+        found = {k: v for k, v in headers if k in names}
+        for n in names:
+            if n in found:
+                val = found[n].decode("latin-1", errors="replace").split(",")[-1].strip()
+                if val:
+                    return val[:64]
+    return str((client or ("?",))[0])
+
+
+class Limiter:
+    """AUTH_MAX_FAILS неверных кодов (доступ, OTP, отозванная сессия, неизвестный профиль) с одного IP —
+    блокировка на AUTH_LOCK_SECONDS. Один общий счётчик для всех способов входа."""
+
+    def __init__(self) -> None:
+        self.fails: dict[str, list[float]] = {}
+        self.until: dict[str, float] = {}
+
+    def blocked(self, key: str) -> bool:
+        until = self.until.get(key, 0.0)
+        if until and until <= time.monotonic():
+            self.until.pop(key, None)
+            self.fails.pop(key, None)
+            return False
+        return bool(until)
+
+    def fail(self, key: str) -> bool:
+        """Учесть неудачу. True — ключ только что заблокирован."""
+        now = time.monotonic()
+        recent = [t for t in self.fails.get(key, []) if now - t < config.AUTH_LOCK_SECONDS] + [now]
+        self.fails[key] = recent
+        if len(self.fails) > 10_000:  # не копим память от сканеров
+            for k in list(self.fails)[:5_000]:
+                self.fails.pop(k, None)
+        if len(recent) >= config.AUTH_MAX_FAILS:
+            self.until[key] = now + config.AUTH_LOCK_SECONDS
+            return True
+        return False
+
+    def reset(self) -> None:
+        self.fails.clear()
+        self.until.clear()
+
+
+LIMITER = Limiter()

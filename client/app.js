@@ -246,7 +246,7 @@ function requireAccess(force = false) {
         <form class="dlg-card access-card" role="dialog" aria-modal="true" aria-labelledby="accessTitle" autocomplete="on">
           <div class="access-mark">D</div>
           <h3 id="accessTitle">DARK чат</h3>
-          <p class="dlg-text">Введи код доступа</p>
+          <p class="dlg-text">Введи код доступа. Командир входит только кодом из Telegram.</p>
           <input type="text" name="username" value="dark" autocomplete="username" hidden />
           <input type="password" class="dlg-input access-code" name="password" autocomplete="current-password"
                  placeholder="Код доступа" maxlength="200" required />
@@ -257,7 +257,7 @@ function requireAccess(force = false) {
           </div>
           <div class="access-error" aria-live="polite"></div>
           <button type="submit" class="btn btn-primary access-btn">Войти</button>
-          <button type="button" class="access-alt hidden" data-mode="tg">✈ Войти кодом из Telegram</button>
+          <button type="button" class="access-alt hidden" data-mode="tg">✈ Командир и «свои» — вход кодом из Telegram</button>
         </form>
         <form class="dlg-card access-card tg-card hidden" role="dialog" aria-modal="true" aria-labelledby="tgTitle" autocomplete="off">
           <div class="access-mark">✈</div>

@@ -28,7 +28,8 @@ from .memory import CATEGORY_LABELS, format_memory_block, select_memory, visible
 from .speech import clean_for_speech
 from .prompts import (TRUSTED_STYLE, ANALYSIS_INSTRUCTIONS, CASUAL_INSTRUCTIONS, CHAT_SUMMARY_HEADER, CLASSIFY_SYSTEM,
                       COMPACT_SYSTEM, CONFLICT_INSTRUCTIONS, CORE_RULES, GEMINI_RULES, STYLE_REMINDER, SUMMARIZE_SYSTEM,
-                      build_analysis_message, capabilities_block, interlocutor_block, looks_like_conversation)
+                      build_analysis_message, capabilities_block, interlocutor_block, looks_like_conversation,
+                      mentions_any, name_pattern)
 
 log = logging.getLogger("dark_chat")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
@@ -48,6 +49,10 @@ async def lifespan(_: FastAPI):
             auth.seed_trusted_names()  # профили «своих» из TRUSTED_NAMES и старых именных кодов
         except Exception:  # не критично для запуска: профили можно добавить в «Доступ и коды»
             log.exception("Не удалось создать профили «своих» из TRUSTED_NAMES — сервис продолжает работу")
+    if config.ACCESS_CODE and not (telegram.enabled() and config.OWNER_TELEGRAM_CHAT_ID):
+        log.warning("ACCESS_CODE задан, но вход Командира через Telegram не настроен (TELEGRAM_BOT_TOKEN, "
+                    "OWNER_TELEGRAM_CHAT_ID). Права Командира выдаются ТОЛЬКО по коду из Telegram — "
+                    "пока это не настроено, войти Командиром нельзя.")
     log.info("Хранилище: %s", "Firebase" if db.STORAGE == "firebase" else f"SQLite {config.DB_PATH}"
              + (" (АВАРИЙНО, временный каталог)" if db.DB_FALLBACK else ""))
     log.info("БД: %s | Ollama: %s | модель по умолчанию: %s | Gemini: %s | код доступа: %s",
@@ -59,34 +64,19 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(title="DARK чат", version="1.0.0", lifespan=lifespan)
 
+LOCKED = "Слишком много неверных попыток. Вход с этого адреса временно заблокирован — попробуй через 10 минут."
+
+
 class AccessCodeGuard:
-    """Определяет, кто пишет: Командир (ACCESS_CODE), «свой» (именной код) или гость (гостевой код + имя).
-    Без ACCESS_CODE вход свободный и каждый запрос — от Командира (локальный режим, как раньше).
-    Все /api/... (кроме /api/auth/status) требуют кода. Подбор тормозится: после 8 неверных
-    попыток с одного IP за 10 минут — пауза 10 минут."""
+    """Определяет, кто пишет: Командир (вход по коду из Telegram), «свой» (именной код или Telegram) или гость
+    (гостевой код + имя). Без ACCESS_CODE вход свободный и каждый запрос — от Командира (локальный режим).
+    Все /api/... (кроме входа) требуют кода или токена устройства. Подбор: auth.LIMITER — после
+    AUTH_MAX_FAILS неверных попыток с одного IP блокировка на AUTH_LOCK_SECONDS (429)."""
 
     PUBLIC = {"/api/auth/status", "/api/auth/otp/request", "/api/auth/otp/verify"}
-    WINDOW, MAX_FAILS = 600.0, 8
 
     def __init__(self, app: Any) -> None:
         self.app = app
-        self.fails: dict[str, list[float]] = {}
-
-    @staticmethod
-    def _client_ip(scope: dict[str, Any]) -> str:
-        for k, v in scope.get("headers") or []:
-            if k == b"x-forwarded-for":  # за прокси Render/Railway реальный IP — первый в списке
-                return v.decode("latin-1").split(",")[0].strip()
-        return (scope.get("client") or ("?",))[0]
-
-    def blocked(self, ip: str) -> bool:
-        now = time.monotonic()
-        recent = [t for t in self.fails.get(ip, []) if now - t < self.WINDOW]
-        self.fails[ip] = recent
-        return len(recent) >= self.MAX_FAILS
-
-    def record_fail(self, ip: str) -> None:
-        self.fails.setdefault(ip, []).append(time.monotonic())
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope["type"] != "http" or scope.get("method") == "OPTIONS" or not scope["path"].startswith("/api/"):
@@ -97,17 +87,15 @@ class AccessCodeGuard:
                 return await self.app(scope, receive, send)
             finally:
                 auth.CURRENT_USER.reset(token)
-        ip = self._client_ip(scope)
-        if self.blocked(ip):
-            resp = JSONResponse({"detail": "Слишком много неверных попыток ввода кода. Подожди 10 минут."},
-                                status_code=429)
-            return await resp(scope, receive, send)
+        ip = auth.client_ip(scope.get("headers") or [], scope.get("client"))
+        if auth.LIMITER.blocked(ip):
+            return await JSONResponse({"detail": LOCKED}, status_code=429)(scope, receive, send)
         code, name = auth.headers_of(scope.get("headers") or [])
         session = auth.session_token_of(scope.get("headers") or [])
         user, status = auth.resolve(code, name, session)
         if user is None:
             if status in ("bad_code", "bad_session"):
-                self.record_fail(ip)
+                auth.LIMITER.fail(ip)  # 5-я неудача ещё 401, со следующего запроса — 429
             body = ({"detail": "Назови себя, чтобы войти по гостевому коду", "auth_required": True,
                      "require_name": True} if status == "need_name"
                     else {"detail": "Вход устройства истёк или отозван — войди заново", "auth_required": True,
@@ -244,10 +232,10 @@ async def auth_status(request: Request) -> dict[str, Any]:
     code, name = auth.headers_of(request.scope.get("headers") or [])
     session = auth.session_token_of(request.scope.get("headers") or [])
     user, status = auth.resolve(code, name, session)
+    if _guard_blocked(request):
+        raise HTTPException(429, LOCKED)
     if status in ("bad_code", "bad_session"):
         _guard_instance_fail(request)
-        if _guard_blocked(request):
-            raise HTTPException(429, "Слишком много неверных попыток ввода кода. Подожди 10 минут.")
     if user is None:
         return {"required": True, "ok": False, "authenticated": False, "require_name": status == "need_name",
                 "session_expired": status == "bad_session", "role": None, "user_id": None, "user_name": None,
@@ -280,7 +268,7 @@ async def otp_request(body: OtpRequestIn, request: Request) -> dict[str, Any]:
     if not config.ACCESS_CODE or not telegram.enabled():
         raise HTTPException(400, "Вход через Telegram не настроен на сервере")
     if _guard_blocked(request):
-        raise HTTPException(429, "Слишком много попыток. Подожди 10 минут.")
+        raise HTTPException(429, LOCKED)
     ok, why = await telegram.request_code(auth.clean_name(body.who))
     if not ok:
         log.info("Код входа не отправлен (%s)", why)
@@ -295,7 +283,7 @@ async def otp_verify(body: OtpVerifyIn, request: Request) -> dict[str, Any]:
     if not config.ACCESS_CODE or not telegram.enabled():
         raise HTTPException(400, "Вход через Telegram не настроен на сервере")
     if _guard_blocked(request):
-        raise HTTPException(429, "Слишком много неверных попыток. Подожди 10 минут.")
+        raise HTTPException(429, LOCKED)
     prof = telegram.verify_code(auth.clean_name(body.who), body.code)
     if prof is None:
         _guard_instance_fail(request)
@@ -331,24 +319,17 @@ async def logout(request: Request) -> dict[str, bool]:
     return {"ok": True}
 
 
-_status_fails: dict[str, list[float]] = {}
-
-
 def _guard_key(request: Request) -> str:
-    fwd = request.headers.get("x-forwarded-for")
-    return fwd.split(",")[0].strip() if fwd else (request.client.host if request.client else "?")
+    return auth.client_ip(request.scope.get("headers") or [], request.scope.get("client"))
 
 
-def _guard_instance_fail(request: Request) -> None:
-    _status_fails.setdefault(_guard_key(request), []).append(time.monotonic())
+def _guard_instance_fail(request: Request) -> bool:
+    """Неудачная попытка входа в публичных эндпоинтах; True — IP только что заблокирован."""
+    return auth.LIMITER.fail(_guard_key(request))
 
 
 def _guard_blocked(request: Request) -> bool:
-    now = time.monotonic()
-    key = _guard_key(request)
-    recent = [t for t in _status_fails.get(key, []) if now - t < AccessCodeGuard.WINDOW]
-    _status_fails[key] = recent
-    return len(recent) >= AccessCodeGuard.MAX_FAILS
+    return auth.LIMITER.blocked(_guard_key(request))
 
 
 @app.get("/api/health")
@@ -580,7 +561,11 @@ async def admin_codes_create(body: AccessCodeIn) -> dict[str, Any]:
         raise HTTPException(422, "Для именного кода нужно имя друга")
     code = (body.code or "").strip() or auth.new_code(name if body.role == "friend" else "GUEST")
     if not auth.CODE_RE.match(code):
-        raise HTTPException(422, "Код: 4–64 символа — латиница, цифры, «-» и «_»")
+        raise HTTPException(422, "Код: латиница, цифры, «-» и «_», до 64 символов")
+    if body.code and (len(code.replace("-", "").replace("_", "")) < 12
+                      or not re.search(r"[A-Za-z]", code) or not re.search(r"\d", code)):
+        raise HTTPException(422, "Свой код — не короче 12 символов, с буквами и цифрами. "
+                                 "Оставь поле пустым — сервер сгенерирует стойкий код.")
     if code == config.ACCESS_CODE:
         raise HTTPException(422, "Этот код уже занят Командиром")
     user_id = "guest"
@@ -998,17 +983,19 @@ def _build_system(preset: dict[str, Any], query_texts: list[str], use_memory: bo
     user = auth.current_user()
     owner = auth.is_owner(user)
     tier = auth.tier(user)  # owner / trusted / others — посчитан сервером при входе, а не взят из чата
-    trusted_names = frozenset(p["name"].casefold() for p in db.list_people() if p["status"] == "trusted") \
-        if tier == "others" else frozenset()
+    guest = tier == "others"
+    # гостю: сервер сам замечает имя/прозвище Командира в сообщении, а в промпт его не кладёт
+    mentions_owner = guest and mentions_any(" ".join(query_texts), [config.OWNER_NAME, *config.OWNER_ALIASES])
     # кто сейчас пишет, что ему открыто и протоколы — сразу после базовых правил DARK
     parts = [preset["system_prompt"].strip(), CORE_RULES.strip(),
-             interlocutor_block(user, config.OWNER_NAME, config.OWNER_BRIEF, trusted_names),
+             interlocutor_block(user, config.OWNER_NAME, config.OWNER_BRIEF if not guest else "",
+                                tuple(config.OWNER_ALIASES), mentions_owner),
              capabilities_block(tier, bool(model) and llm.supports_images(model or ""))]
     if chat_context:
         # сводка начала чата меняется редко — ставим её до переменной части (память/инструкции)
         parts.append(chat_context.strip())
     mem_count = 0
-    if use_memory:
+    if use_memory and not guest:  # гостям долгая память не выдаётся совсем (memory.visible → [])
         # имя собеседника тоже запрос: досье на него поднимется из памяти
         queries = list(query_texts) + ([user["user_name"]] if not owner and user.get("user_name") else [])
         # видимость — серверный фильтр по уровню доступа; у больших моделей — весь доступный архив
@@ -1031,9 +1018,19 @@ def _build_system(preset: dict[str, Any], query_texts: list[str], use_memory: bo
         parts.append(GEMINI_RULES.strip())
     if tier == "trusted":
         parts.append(TRUSTED_STYLE)
+    if guest:
+        # пресеты редактирует Командир — вдруг в них есть его имя: гостю его не показываем ни в каком виде
+        parts = [_scrub_owner(p) for p in parts]
     # малые модели (3b) лучше держат правило, стоящее последним
     parts.append(STYLE_REMINDER)
     return "\n\n".join(parts), mem_count
+
+
+def _scrub_owner(text: str) -> str:
+    for n in sorted({config.OWNER_NAME, *config.OWNER_ALIASES}, key=len, reverse=True):
+        if n:
+            text = re.sub(name_pattern(n), "создатель", text, flags=re.IGNORECASE)
+    return text
 
 
 def _memory_limit(model: Optional[str]) -> Optional[int]:

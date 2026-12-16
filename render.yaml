@@ -16,7 +16,9 @@ services:
         value: "1"
       - key: GEMINI_API_KEY
         sync: false
-      - key: ACCESS_CODE           # код входа в чат; без него страница открыта всем по ссылке
+      - key: ACCESS_CODE           # закрытый режим; права Командира — только по коду из Telegram
+        sync: false
+      - key: OWNER_ALIASES         # прозвища Командира (скрываются от гостей)
         sync: false
       - key: TRUSTED_NAMES         # подтверждённые «свои» по умолчанию, через запятую
         sync: false

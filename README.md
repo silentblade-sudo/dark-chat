@@ -113,7 +113,7 @@ cp .env.example .env
 | `GEMINI_API_KEY`  | —                          | ключ Google AI Studio; пусто — Gemini выключен |
 | `GEMINI_MODELS`   | `gemini-3.6-flash,gemini-3.1-flash-lite` | модели Gemini в селекторе |
 | `CLOUD_MODE`      | `0`                        | `1` — облако без Ollama: в интерфейсе только Gemini |
-| `ACCESS_CODE`     | —                          | код входа; пусто — вход свободный |
+| `ACCESS_CODE`     | —                          | закрытый режим; пусто — вход свободный. Командир — только через Telegram |
 | `TTS_VOICE`       | `en-US-AvaMultilingualNeural` | базовый голос пресета «Ласковый аниме-голос» (`TTS_PITCH=+22Hz`, `TTS_RATE=+4%`) |
 | `FIREBASE_DB_URL` | — | Firebase Realtime Database; пусто — локальный SQLite |
 | `FIREBASE_SERVICE_ACCOUNT_JSON` | — | ключ сервисного аккаунта одной строкой |
@@ -231,9 +231,11 @@ data: {"type": "error", "message": "...", "user_message_removed": true}
 3. Получишь постоянную ссылку `https://….onrender.com` — по HTTPS PWA ставится и на телефон полноценно.
 
 Важно:
-- **Код доступа.** Если `ACCESS_CODE` задан, все `/api/...` требуют заголовок `X-Access-Code`; при открытии
-  страницы появляется окно ввода кода (код хранится в `localStorage` браузера). После 8 неверных попыток
-  с одного IP — пауза 10 минут. Пустой `ACCESS_CODE` — вход свободный (как локально).
+- **Доступ.** Если `ACCESS_CODE` задан, все `/api/...` требуют именной/гостевой код (`X-Access-Code`) или токен
+  устройства (`X-Session-Token`). Командир входит **только** одноразовым кодом из Telegram — сам `ACCESS_CODE`
+  прав не даёт, поэтому на сервере обязательно задай `TELEGRAM_BOT_TOKEN` и `OWNER_TELEGRAM_CHAT_ID`.
+  После 5 неверных попыток с одного IP — блокировка на 10 минут (429). Гостям долгая память не выдаётся.
+  Пустой `ACCESS_CODE` — вход свободный (как локально).
 - **Данные.** На бесплатном плане Render диск стирается при каждом деплое и перезапуске — чаты и долгая память
   пропадут. Для постоянного хранения нужен платный диск (закомментирован в `render.yaml`, `DB_PATH=/var/data/dark_chat.db`)
   или Railway Volume.

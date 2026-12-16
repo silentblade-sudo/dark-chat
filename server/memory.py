@@ -30,13 +30,13 @@ CLOSED_FOR_OTHERS = {"dossier", "owner_brief"}
 
 def visible(items: list[dict[str, Any]], tier: str) -> list[dict[str, Any]]:
     """Серверный фильтр памяти по уровню доступа — до сборки контекста, а не «на честном слове» в промпте.
-    owner — всё; trusted — «Для всех» и «Свои» (без «Секретно»); others — только «Для всех», без досье
-    и сведений о Командире."""
+    owner — всё; trusted — «Для всех» и «Свои» (без «Секретно»); others (гости, неподтверждённые,
+    снятые, «Предатели») — НИЧЕГО: долгая память им не выдаётся совсем, даже записи «Для всех»."""
     if tier == "owner":
         return items
     if tier == "trusted":
         return [i for i in items if i.get("scope") in ("all", "trusted")]
-    return [i for i in items if i.get("scope") == "all" and i.get("category") not in CLOSED_FOR_OTHERS]
+    return []
 
 _WORD = re.compile(r"[\wё]+", re.IGNORECASE)
 _STOP = {

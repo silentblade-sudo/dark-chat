@@ -163,6 +163,18 @@ OTP_TTL: int = _int("OTP_TTL", 300)               # сколько живёт к
 OTP_MAX_ATTEMPTS: int = _int("OTP_MAX_ATTEMPTS", 5)  # неверных вводов — и код сгорает
 OTP_RESEND_SECONDS: int = _int("OTP_RESEND_SECONDS", 60)
 SESSION_DAYS: int = _int("SESSION_DAYS", 30)       # сколько живёт вход устройства
+# Защита от перебора: столько неверных кодов с одного IP — и блокировка на AUTH_LOCK_SECONDS
+AUTH_MAX_FAILS: int = max(1, int(os.getenv("AUTH_MAX_FAILS", "5") or 5))
+AUTH_LOCK_SECONDS: int = max(60, int(os.getenv("AUTH_LOCK_SECONDS", "600") or 600))
+# Откуда брать IP клиента для блокировки. По умолчанию на Render (переменная RENDER) — заголовки Cloudflare,
+# иначе адрес соединения. Свой прокси: CLIENT_IP_HEADER=x-real-ip (заголовок, который прокси ПЕРЕЗАПИСЫВАЕТ).
+_ip_hdr = os.getenv("CLIENT_IP_HEADER", "").strip().lower()
+CLIENT_IP_HEADERS: list[str] = ([h.strip() for h in _ip_hdr.split(",") if h.strip()] if _ip_hdr and _ip_hdr != "none"
+                                else [] if _ip_hdr == "none"
+                                else ["true-client-ip", "cf-connecting-ip"] if os.getenv("RENDER") else [])
+# Другие имена/прозвища Командира через запятую (только в .env): гостю они не показываются,
+# а сервер по ним замечает, что гость говорит о создателе
+OWNER_ALIASES: list[str] = [a.strip() for a in os.getenv("OWNER_ALIASES", "").split(",") if a.strip()]
 
 # ── Нейросетевая озвучка edge-tts (работает и на Linux-сервере, без Windows SAPI) ──
 # Единственный пресет «Ласковый аниме-голос». Базовый голос — мультиязычный женский: он читает русский
