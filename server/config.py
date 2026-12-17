@@ -162,6 +162,17 @@ TELEGRAM_PROXY: str = os.getenv("TELEGRAM_PROXY", "").strip()
 OTP_TTL: int = _int("OTP_TTL", 300)               # сколько живёт код, секунды
 OTP_MAX_ATTEMPTS: int = _int("OTP_MAX_ATTEMPTS", 5)  # неверных вводов — и код сгорает
 OTP_RESEND_SECONDS: int = _int("OTP_RESEND_SECONDS", 60)
+# Общее кодовое слово «своих»: без него «свой» не получит код. Хранится только на сервере, наружу не отдаётся.
+# Пусто — вход «своих» закрыт (Командир входит как обычно).
+TRUSTED_CODEWORD: str = os.getenv("TRUSTED_CODEWORD", "").strip()
+# 1 — код «своего» начинает работать только после «✅ Одобрить» Командира в Telegram; 0 — сразу, «Отклонить» сжигает
+TRUSTED_LOGIN_APPROVAL: bool = _bool("TRUSTED_LOGIN_APPROVAL", True)
+# Как бот получает нажатия кнопок: webhook (адрес сервиса; на Render берётся RENDER_EXTERNAL_URL) или опрос
+TELEGRAM_WEBHOOK_BASE: str = (os.getenv("TELEGRAM_WEBHOOK_BASE", "").strip()
+                              or os.getenv("RENDER_EXTERNAL_URL", "").strip()).rstrip("/")
+TELEGRAM_POLLING: bool = _bool("TELEGRAM_POLLING", True)
+# Часовой пояс времени в уведомлениях (например Europe/Moscow); пусто — UTC
+NOTIFY_TZ: str = os.getenv("NOTIFY_TZ", "").strip()
 SESSION_DAYS: int = _int("SESSION_DAYS", 30)       # сколько живёт вход устройства
 # Защита от перебора: столько неверных кодов с одного IP — и блокировка на AUTH_LOCK_SECONDS
 AUTH_MAX_FAILS: int = max(1, int(os.getenv("AUTH_MAX_FAILS", "5") or 5))

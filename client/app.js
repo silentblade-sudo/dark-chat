@@ -262,8 +262,14 @@ function requireAccess(force = false) {
         <form class="dlg-card access-card tg-card hidden" role="dialog" aria-modal="true" aria-labelledby="tgTitle" autocomplete="off">
           <div class="access-mark">✈</div>
           <h3 id="tgTitle">Вход с этого устройства</h3>
-          <p class="dlg-text tg-step-text">Код придёт в Telegram, привязанный к профилю. Командир — «Командир», «свои» — своё имя.</p>
-          <input type="text" class="dlg-input tg-who" maxlength="40" placeholder="Кто входит" autocomplete="nickname" />
+          <div class="tg-roles" role="radiogroup" aria-label="Кто входит">
+            <button type="button" class="tg-role active" data-role="owner" role="radio" aria-checked="true">Командир</button>
+            <button type="button" class="tg-role" data-role="trusted" role="radio" aria-checked="false">Свой</button>
+          </div>
+          <p class="dlg-text tg-step-text">Код придёт в Telegram Командира.</p>
+          <input type="text" class="dlg-input tg-who hidden" maxlength="40" placeholder="Твоё имя" autocomplete="nickname" />
+          <input type="password" class="dlg-input tg-word hidden" maxlength="100" placeholder="Кодовое слово"
+                 autocomplete="off" autocapitalize="off" spellcheck="false" />
           <input type="text" class="dlg-input tg-code hidden" maxlength="6" inputmode="numeric" pattern="[0-9]*"
                  autocomplete="one-time-code" placeholder="Код из Telegram" />
           <div class="access-error tg-error" aria-live="polite"></div>
@@ -328,11 +334,28 @@ function requireAccess(force = false) {
       const tgForm = $('.tg-card', overlay);
       const tgWho = $('.tg-who', overlay), tgCode = $('.tg-code', overlay), tgBtn = $('.tg-btn', overlay);
       const tgErr = $('.tg-error', overlay), tgText = $('.tg-step-text', overlay);
-      let tgSent = false;
+      const tgWord = $('.tg-word', overlay);
+      let tgSent = false, tgRole = 'owner';
       const tgReset = () => {
         tgSent = false; tgCode.classList.add('hidden'); tgCode.required = false; tgCode.value = '';
-        tgBtn.textContent = 'Получить код'; tgErr.textContent = ''; tgWho.disabled = false;
+        tgBtn.textContent = 'Получить код'; tgErr.textContent = ''; tgWho.disabled = false; tgWord.disabled = false;
+        const trusted = tgRole === 'trusted';
+        tgWho.classList.toggle('hidden', !trusted); tgWho.required = trusted;
+        tgWord.classList.toggle('hidden', !trusted); tgWord.required = trusted;
+        tgText.textContent = trusted ? 'Имя и кодовое слово. Запрос уйдёт Командиру — код придёт после его одобрения.'
+          : 'Код придёт в Telegram Командира.';
+        overlay.querySelectorAll('.tg-role').forEach(b => {
+          b.classList.toggle('active', b.dataset.role === tgRole);
+          b.setAttribute('aria-checked', String(b.dataset.role === tgRole));
+        });
       };
+      overlay.addEventListener('click', e => {
+        const r = e.target.closest('.tg-role');
+        if (!r || tgSent) return;
+        tgRole = r.dataset.role;
+        tgReset();
+        (tgRole === 'trusted' ? tgWho : tgBtn).focus();
+      });
       overlay.addEventListener('click', e => {
         const alt = e.target.closest('.access-alt');
         if (!alt) return;
@@ -340,23 +363,29 @@ function requireAccess(force = false) {
         form.classList.toggle('hidden', toTg);
         tgForm.classList.toggle('hidden', !toTg);
         tgReset();
-        (toTg ? tgWho : input).focus();
+        (toTg ? (tgRole === 'trusted' ? tgWho : tgBtn) : input).focus();
       });
       fetchAuthStatus(null, null).then(st => {
         if (st.telegram_login) $('.access-alt[data-mode="tg"]', overlay).classList.remove('hidden');
+        if (!st.trusted_login) $('.tg-role[data-role="trusted"]', overlay).classList.add('hidden');
       }).catch(() => {});
       tgForm.addEventListener('submit', async e => {
         e.preventDefault();
-        const who = tgWho.value.trim();
-        if (!who) return;
+        const who = tgRole === 'owner' ? 'Командир' : tgWho.value.trim();
+        if (!who || (tgRole === 'trusted' && !tgSent && !tgWord.value.trim())) return;
         tgBtn.disabled = true; tgErr.textContent = ''; tgErr.classList.remove('ok');
         try {
           if (!tgSent) {
             const res = await fetch(API + '/api/auth/otp/request', { method: 'POST',
-              headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ who }) });
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ who, codeword: tgRole === 'trusted' ? tgWord.value : null,
+                                     device: navigator.userAgent }) });
             const j = await res.json();
-            if (!res.ok) throw new Error(j.detail || `HTTP ${res.status}`);
-            tgSent = true; tgWho.disabled = true;
+            if (!res.ok) {
+              if (tgRole === 'trusted') { tgWord.value = ''; tgWord.focus(); }
+              throw new Error(j.detail || `HTTP ${res.status}`);
+            }
+            tgSent = true; tgWho.disabled = true; tgWord.value = ''; tgWord.disabled = true;
             tgCode.classList.remove('hidden'); tgCode.required = true; tgCode.focus();
             tgBtn.textContent = 'Войти';
             tgErr.textContent = j.message; tgErr.classList.add('ok');
@@ -377,7 +406,9 @@ function requireAccess(force = false) {
           }
         } catch (ex) {
           tgErr.textContent = ex.message || 'Сервер недоступен';
-          if (tgSent) { tgCode.select(); tgCode.classList.add('shake'); setTimeout(() => tgCode.classList.remove('shake'), 400); }
+          if (tgSent && !/не одобрил/.test(ex.message || '')) {
+            tgCode.select(); tgCode.classList.add('shake'); setTimeout(() => tgCode.classList.remove('shake'), 400);
+          }
         }
         tgBtn.disabled = false;
       });
@@ -690,19 +721,12 @@ $('#deviceList').addEventListener('click', async e => {
     loadDevices(); loadPeople();
   } catch (err) { toast(err.message, 'error'); }
 });
-$('#codeRole').addEventListener('change', e => {
-  const guest = e.target.value === 'guest';
-  $('#codeName').classList.toggle('hidden', guest);
-  $('#codeName').required = !guest;
-});
-$('#codeName').required = true;
 $('#codeForm').addEventListener('submit', async e => {
   e.preventDefault();
-  const role = $('#codeRole').value;
-  const body = { role, user_name: role === 'friend' ? $('#codeName').value.trim() : '', code: $('#codeValue').value.trim() || null };
+  const body = { role: 'guest', user_name: '', code: $('#codeValue').value.trim() || null };
   try {
     const c = await api('/api/admin/codes', { method: 'POST', body });
-    $('#codeName').value = ''; $('#codeValue').value = '';
+    $('#codeValue').value = '';
     await loadCodes();
     await copyText(c.code);
     toast(`Код ${c.code} создан и скопирован`, 'ok');
@@ -1324,6 +1348,7 @@ function appendMessage(msg, opts = {}) {
         ${isUser ? '' : '<button class="speak" title="Озвучить">▶ Озвучить</button>'}
         <button class="copy" title="Скопировать текст">⧉ Копировать</button>
         <button class="remember owner-only" title="Сохранить в долгую память">⛧ Запомнить</button>
+        <button class="save-link owner-only hidden" title="Сохранить ссылку из сообщения в «Долгую память»">🔗 Ссылку в память</button>
         <button class="delete" title="Удалить сообщение">✕</button>
       </div>
     </div>`;
@@ -1346,6 +1371,7 @@ function appendMessage(msg, opts = {}) {
 
 function setMessageContent(node, text, plain = false) {
   node._raw = text;
+  refreshLinkButton(node);
   const content = $('.msg-content', node);
   if (plain) {
     content.className = 'msg-content plain';
@@ -1367,6 +1393,8 @@ el.messages.addEventListener('click', async e => {
   } else if (btn.classList.contains('copy')) {
     await copyText(text);
     toast('Скопировано', 'ok');
+  } else if (btn.classList.contains('save-link')) {
+    await quickSaveLink(text);
   } else if (btn.classList.contains('remember')) {
     openMemory({ content: text.slice(0, MEMORY.maxChars), category: 'note', sourceId: Number(node.dataset.id) || null });
   } else if (btn.classList.contains('delete')) {
@@ -1954,7 +1982,7 @@ exportMemoryBox.addEventListener('change', () =>
 
 /** Скачивает ответ сервера как файл (имя — из Content-Disposition). */
 async function downloadExport(init) {
-  const res = await fetch(API + '/api/export' + (init.query || ''), {
+  const res = await fetch(API + (init.path || '/api/export') + (init.query || ''), {
     method: init.method || 'GET',
     headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: init.body ? JSON.stringify(init.body) : undefined,
@@ -2145,14 +2173,46 @@ async function loadCategories() {
 }
 
 async function loadMemory() {
-  const q = $('#memSearch').value.trim();
-  const cat = $('#memFilter').value;
-  const params = new URLSearchParams();
-  if (q) params.set('q', q);
-  if (cat) params.set('category', cat);
-  state.memory = await api(`/api/memory${params.toString() ? '?' + params : ''}`);
+  state.memoryAll = await api('/api/memory');
   renderMemory();
-  if (!q && !cat) updateMemoryCount(state.memory);
+  updateMemoryCount(state.memoryAll);
+}
+
+/* Фильтры и сортировка «Долгой памяти» — та же логика, что у сервера (server/memory.py: filter_items, sort_items). */
+const MEM_SCOPE_ORDER = { owner_only: 0, trusted: 1, all: 2 };
+const isLinkItem = m => m.category === 'link' || !!m.url;
+const memFreshKey = m => `${m.updated_at || m.created_at || ''}|${String(m.id).padStart(10, '0')}`;
+
+function filterMemory(items) {
+  const q = $('#memSearch').value.trim().toLowerCase();
+  const cat = $('#memFilter').value, scope = $('#memScopeFilter').value;
+  const linksOnly = $('#memLinksOnly').getAttribute('aria-pressed') === 'true';
+  return items.filter(m => (!cat || m.category === cat) && (!scope || m.scope === scope) && (!linksOnly || isLinkItem(m))
+    && (!q || [m.content, m.url, m.link_title, m.link_note].join(' ').toLowerCase().includes(q)));
+}
+
+function sortMemory(items, sort) {
+  const byFresh = [...items].sort((a, b) => memFreshKey(b).localeCompare(memFreshKey(a)));
+  const stable = (arr, key) => arr.map((m, i) => [m, i]).sort((x, y) => key(x[0], y[0]) || x[1] - y[1]).map(x => x[0]);
+  const catLabel = m => (state.categories[m.category] || m.category || '').toLowerCase();
+  switch (sort) {
+    case 'priority': return stable(byFresh, (a, b) => b.priority - a.priority);
+    case 'date_desc': return byFresh;
+    case 'date_asc': return byFresh.reverse();
+    case 'category': return stable(stable(byFresh, (a, b) =>
+      (a.link_title || a.content || '').toLowerCase().localeCompare((b.link_title || b.content || '').toLowerCase(), 'ru')),
+      (a, b) => catLabel(a).localeCompare(catLabel(b), 'ru'));
+    default: return stable(byFresh, (a, b) =>
+      ((MEM_SCOPE_ORDER[a.scope] ?? 9) - (MEM_SCOPE_ORDER[b.scope] ?? 9)) || (b.priority - a.priority));
+  }
+}
+
+/** Адрес для href: только http(s) — то же правило, что на сервере. Иначе null (ссылка не станет кликабельной). */
+function safeHttpUrl(raw) {
+  const v = String(raw || '').trim();
+  if (!/^https?:\/\//i.test(v) || /[\s<>"'`\\]/.test(v)) return null;
+  try { const u = new URL(v); return (u.protocol === 'http:' || u.protocol === 'https:') && u.hostname ? v : null; }
+  catch { return null; }
 }
 
 async function refreshMemoryCount() {
@@ -2191,24 +2251,30 @@ function updateMemCounter() {
 const SCOPE_UI = {
   owner_only: ['🔒', 'Секретно', 'Только Командир. Не раскрывается никому — даже «своим»'],
   trusted: ['🤝', 'Свои', 'Командир и подтверждённые «свои»: досье, разведданные, разборы'],
-  all: ['👁', 'Для всех', 'Видят все, включая гостей, — но досье и сведения о Командире гостям не уходят никогда'],
+  all: ['👁', 'Чужие', 'Общие сведения. Гостям долгая память не выдаётся вовсе — даже эти записи'],
 };
 const scopeUi = s => SCOPE_UI[s] || SCOPE_UI.owner_only;
 const nextScope = s => ({ owner_only: 'trusted', trusted: 'all', all: 'owner_only' })[s] || 'trusted';
 
-function renderMemory() {
-  const list = $('#memoryList');
-  if (!state.memory.length) {
-    list.innerHTML = '<div class="empty">Память пуста. Добавь цели, принципы, правила и факты о себе —<br>DARK будет учитывать их во всех чатах.</div>';
-    return;
-  }
-  list.innerHTML = state.memory.map(m => `
+function memoryCard(m) {
+  const url = isLinkItem(m) ? safeHttpUrl(m.url) : null;
+  const body = url ? `
+      <div class="mem-link">
+        <a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer" class="mem-link-title">${escapeHtml(m.link_title || url)}</a>
+        ${m.link_title ? `<div class="mem-link-url">${escapeHtml(url)}</div>` : ''}
+        ${m.link_note ? `<div class="mem-link-note">${escapeHtml(m.link_note)}</div>` : ''}
+        <button type="button" class="mem-copy-link" data-act="copylink" title="Скопировать адрес">⧉ Копировать ссылку</button>
+      </div>`
+    : `<div class="mem-content">${m.content.length > MEMORY.listPreview
+        ? escapeHtml(m.content.slice(0, MEMORY.listPreview)) + `<span class="mem-more">… ещё ${fmtNum(m.content.length - MEMORY.listPreview)} симв. — ✎ откроет запись целиком</span>`
+        : escapeHtml(m.content)}</div>`;
+  return `
     <div class="mem-item ${m.is_active ? '' : 'inactive'} ${m.pinned ? 'pinned' : ''} ${m.id === state.memEditingId ? 'editing' : ''}" data-id="${m.id}">
       <div class="mem-top">
         <span class="mem-cat ${m.category}">${escapeHtml(state.categories[m.category] || m.category)}</span>
         <span class="mem-scope ${m.scope}" title="${escapeHtml(scopeUi(m.scope)[2])}">${scopeUi(m.scope)[0]} ${scopeUi(m.scope)[1]}</span>
-        <span>приоритет ${m.priority}</span>
-        <span>· ${fmtTime(m.updated_at)}</span>
+        <span class="mem-pr" title="Приоритет">★${m.priority}</span>
+        <span class="mem-date">${fmtTime(m.updated_at)}</span>
         <span class="mem-actions owner-only">
           <button data-act="scope" title="Видимость: ${escapeHtml(scopeUi(m.scope)[1])} → ${escapeHtml(scopeUi(nextScope(m.scope))[1])}">${scopeUi(nextScope(m.scope))[0]}</button>
           <button data-act="pin" class="${m.pinned ? 'on' : ''}" title="${m.pinned ? 'Открепить' : 'Закрепить (всегда в контексте)'}">★</button>
@@ -2217,10 +2283,38 @@ function renderMemory() {
           <button data-act="delete" class="del" title="Удалить">✕</button>
         </span>
       </div>
-      <div class="mem-content">${m.content.length > MEMORY.listPreview
-        ? escapeHtml(m.content.slice(0, MEMORY.listPreview)) + `<span class="mem-more">… ещё ${fmtNum(m.content.length - MEMORY.listPreview)} симв. — ✎ откроет запись целиком</span>`
-        : escapeHtml(m.content)}</div>
-    </div>`).join('');
+      ${body}
+    </div>`;
+}
+
+function renderMemory() {
+  const list = $('#memoryList');
+  const all = state.memoryAll || [];
+  const sort = $('#memSort').value || 'access';
+  state.memory = sortMemory(filterMemory(all), sort);
+  $('#memCount').textContent = all.length ? `${state.memory.length} из ${all.length}` : '';
+  if (!all.length) {
+    list.innerHTML = '<div class="empty">Память пуста. Добавь цели, принципы, правила и факты о себе —<br>DARK будет учитывать их во всех чатах.</div>';
+    return;
+  }
+  if (!state.memory.length) {
+    list.innerHTML = '<div class="empty">Ничего не найдено — измени поиск или фильтры.</div>';
+    return;
+  }
+  // разделители групп: по уровню доступа или по категории — чтобы 70+ записей не сливались
+  const groupOf = sort === 'access' ? m => `${scopeUi(m.scope)[0]} ${scopeUi(m.scope)[1]}`
+    : sort === 'category' ? m => state.categories[m.category] || m.category : null;
+  const counts = {};
+  if (groupOf) state.memory.forEach(m => { const g = groupOf(m); counts[g] = (counts[g] || 0) + 1; });
+  let last = null;
+  list.innerHTML = state.memory.map(m => {
+    let head = '';
+    if (groupOf && groupOf(m) !== last) {
+      last = groupOf(m);
+      head = `<div class="mem-group" role="heading" aria-level="4"><span>${escapeHtml(last)}</span><b>${counts[last]}</b></div>`;
+    }
+    return head + memoryCard(m);
+  }).join('');
 }
 
 function resetMemoryForm(prefill = {}) {
@@ -2229,6 +2323,10 @@ function resetMemoryForm(prefill = {}) {
   $('#memFormTitle').textContent = prefill.content ? 'Запомнить из сообщения' : 'Новая запись';
   $('#memCategory').value = prefill.category || 'fact';
   $('#memContent').value = prefill.content || '';
+  $('#memUrl').value = prefill.url || '';
+  $('#memLinkTitle').value = prefill.link_title || '';
+  $('#memLinkNote').value = prefill.link_note || '';
+  toggleLinkFields();
   $('#memPriority').value = 5;
   $('#memPriorityVal').textContent = '5';
   $('#memPinned').checked = false;
@@ -2257,24 +2355,59 @@ $('#memContent').addEventListener('input', updateMemCounter);
 $('#memPriority').addEventListener('input', e => { $('#memPriorityVal').textContent = e.target.value; });
 $('#memCancel').addEventListener('click', () => resetMemoryForm());
 
-let memSearchTimer;
-$('#memSearch').addEventListener('input', () => {
-  clearTimeout(memSearchTimer);
-  memSearchTimer = setTimeout(loadMemory, 250);
+// фильтры, поиск и сортировка — мгновенно, без запроса к серверу
+$('#memSearch').addEventListener('input', renderMemory);
+['#memFilter', '#memScopeFilter', '#memSort'].forEach(sel => $(sel).addEventListener('change', () => {
+  if (sel === '#memSort') localStorage.setItem('dark.memSort', $('#memSort').value);
+  renderMemory();
+}));
+$('#memSort').value = localStorage.getItem('dark.memSort') || 'access';
+$('#memLinksOnly').addEventListener('click', e => {
+  const on = e.currentTarget.getAttribute('aria-pressed') !== 'true';
+  e.currentTarget.setAttribute('aria-pressed', String(on));
+  renderMemory();
 });
-$('#memFilter').addEventListener('change', loadMemory);
+
+/** Категория «Ссылка» — вместо текста поля адреса, заголовка и заметки. */
+function toggleLinkFields() {
+  const link = $('#memCategory').value === 'link';
+  $('#memLinkFields').classList.toggle('hidden', !link);
+  $('#memContentField').classList.toggle('hidden', link);
+  $('#memUrl').required = link;
+  if (link) $('#memSave').disabled = false; else updateMemCounter();
+}
+$('#memCategory').addEventListener('change', () => { toggleLinkFields(); if ($('#memCategory').value === 'link') $('#memUrl').focus(); });
+// вставили в «Содержание» один адрес — сразу превращаем запись в ссылку
+$('#memContent').addEventListener('input', () => {
+  const v = $('#memContent').value.trim();
+  if ($('#memCategory').value !== 'link' && /^https?:\/\/\S+$/i.test(v)) {
+    $('#memCategory').value = 'link';
+    $('#memUrl').value = v;
+    $('#memContent').value = '';
+    toggleLinkFields();
+    $('#memLinkTitle').focus();
+    toast('Похоже на ссылку — заполни заголовок и заметку');
+  }
+});
 
 $('#memoryForm').addEventListener('submit', async e => {
   e.preventDefault();
-  const content = $('#memContent').value.trim();
-  if (!content) { toast('Пустая запись', 'error'); return; }
+  const isLink = $('#memCategory').value === 'link';
+  if (isLink && !safeHttpUrl($('#memUrl').value)) {
+    toast('Адрес — только http:// или https:// (javascript:, data: и другие схемы запрещены)', 'error');
+    $('#memUrl').focus();
+    return;
+  }
+  const content = isLink ? '' : $('#memContent').value.trim();
+  if (!isLink && !content) { toast('Пустая запись', 'error'); return; }
   if (content.length > MEMORY.maxChars) {
     toast(`Запись длиннее ${fmtNum(MEMORY.maxChars)} символов — сократи или раздели на несколько`, 'error');
     return;
   }
   const body = {
     category: $('#memCategory').value,
-    content,
+    ...(isLink ? { url: $('#memUrl').value.trim(), link_title: $('#memLinkTitle').value.trim(),
+                   link_note: $('#memLinkNote').value.trim() } : { content }),
     priority: Number($('#memPriority').value),
     pinned: $('#memPinned').checked,
     is_active: $('#memActive').checked,
@@ -2300,6 +2433,11 @@ $('#memoryList').addEventListener('click', async e => {
   const id = Number(btn.closest('.mem-item').dataset.id);
   const item = state.memory.find(m => m.id === id);
   if (!item) return;
+  if (btn.dataset.act === 'copylink') {
+    await copyText(item.url);
+    toast('Ссылка скопирована', 'ok');
+    return;
+  }
   try {
     switch (btn.dataset.act) {
       case 'pin':
@@ -2317,7 +2455,12 @@ $('#memoryList').addEventListener('click', async e => {
         state.memSourceMessageId = null;
         $('#memFormTitle').textContent = 'Редактирование';
         $('#memCategory').value = item.category;
-        $('#memContent').value = item.content;
+        $('#memContent').value = isLinkItem(item) ? '' : item.content;
+        $('#memUrl').value = item.url || '';
+        $('#memLinkTitle').value = item.link_title || '';
+        $('#memLinkNote').value = item.link_note || '';
+        if (isLinkItem(item)) $('#memCategory').value = 'link';
+        toggleLinkFields();
         updateMemCounter();
         $('#memPriority').value = item.priority;
         $('#memPriorityVal').textContent = item.priority;
@@ -2326,7 +2469,7 @@ $('#memoryList').addEventListener('click', async e => {
         $('#memScope').value = SCOPE_UI[item.scope] ? item.scope : 'owner_only';
         $('#memSave').textContent = 'Обновить';
         renderMemory();
-        $('#memContent').focus();
+        (isLinkItem(item) ? $('#memUrl') : $('#memContent')).focus();
         return;
       case 'delete':
         if (!await darkConfirm('Удалить из долгой памяти?',
@@ -2347,10 +2490,17 @@ $('#memoryList').addEventListener('click', async e => {
 const normMem = t => String(t || '').split(/\s+/).filter(Boolean).join(' ').toLowerCase();
 const titleMem = t => normMem(String(t || '').trim().split('\n', 1)[0]);
 
-/** Окно подтверждения: что распознано, сколько новых, единые приоритет/видимость. */
-function memImportDialog(files, records, errors = []) {
+const SCOPE_OPTIONS = `
+            <option value="owner_only">🔒 Секретно — только Командир</option>
+            <option value="trusted">🤝 Свои — Командир и подтверждённые</option>
+            <option value="all">👁 Чужие — для всех (без досье)</option>`;
+
+/** Окно подтверждения: что распознано, распределение по разделам, сколько новых/дублей/отклонено,
+ *  отдел (видимость) — как в файле или принудительно, единый приоритет. */
+function memImportDialog(files, records, errors = [], preview = null) {
   return new Promise(resolve => {
     const fresh = records.filter(r => !r.dup);
+    const sections = Object.entries(preview?.sections || {});
     const overlay = document.createElement('div');
     overlay.className = 'dlg-overlay';
     const prOpts = ['<option value="auto">Авто — по типу данных</option>']
@@ -2364,18 +2514,19 @@ function memImportDialog(files, records, errors = []) {
           <span>Всего: <b>${records.length}</b></span>
           <span>Новых: <b class="ok">${fresh.length}</b></span>
           <span>Дубликатов: <b class="${records.length - fresh.length ? 'warn' : ''}">${records.length - fresh.length}</b></span>
+          ${preview?.invalid ? `<span>Отклонено: <b class="warn">${preview.invalid}</b></span>` : ''}
         </div>
+        ${sections.length ? `<table class="mi-sections"><thead><tr><th>Раздел</th><th>Записей</th><th>Новых</th></tr></thead><tbody>
+          ${sections.map(([name, c]) => `<tr><td>${escapeHtml(name)}</td><td>${c.total}</td><td>${c.new}</td></tr>`).join('')}
+          </tbody></table>` : ''}
         <div class="grid-2 mi-opts">
           <label class="field"><span>Приоритет</span><select id="miPriority">${prOpts}</select></label>
-          <label class="field"><span>Видимость</span><select id="miScope">
-            <option value="auto">Авто — по типу данных</option>
-            <option value="owner_only">🔒 Секретно — только Командир</option>
-            <option value="trusted">🤝 Свои — Командир и подтверждённые</option>
-            <option value="all">👁 Для всех (без досье)</option>
+          <label class="field"><span>Отдел (видимость)</span><select id="miScope">
+            <option value="auto">Как в файле / по типу данных</option>${SCOPE_OPTIONS}
           </select></label>
         </div>
-        <label class="check"><input type="checkbox" id="miSkipDup" checked /><span>Пропустить дубликаты (по имени, заголовку или тексту)</span></label>
-        <p class="mi-hint">Авто: досье предателей — приоритет 8, остальные досье — 7, видимость «Свои»; «Ветвящиеся заметки» — 5 (6 с толкованием), «Секретно». Прочий JSON — категория, приоритет и видимость из формы «Новая запись».</p>
+        <label class="check"><input type="checkbox" id="miSkipDup" checked /><span>Пропустить дубликаты (по тексту, заголовку или адресу ссылки)</span></label>
+        <p class="mi-hint">Выгрузка DARK — отделы и категории как в файле. Авто: досье предателей — приоритет 8, остальные досье — 7, видимость «Свои»; «Ветвящиеся заметки» — 5 (6 с толкованием), «Секретно». Прочий JSON — категория, приоритет и видимость из формы «Новая запись».</p>
         ${fresh.length ? `<details class="mi-preview"><summary>Пример записей</summary>${fresh.slice(0, 3).map(r =>
           `<pre>${escapeHtml(r.content.length > 400 ? r.content.slice(0, 400) + '…' : r.content)}</pre>`).join('')}</details>` : ''}
         <div class="dlg-actions">
@@ -2429,34 +2580,46 @@ async function importMemoryFiles(fileList) {
     } else if (files.length) toast('В файлах не нашлось записей для памяти', 'error');
     return;
   }
-  // дубликаты: такие же текст или заголовок (для досье заголовок — «Досье: имя») уже есть в памяти или в этом же импорте
-  let existing = [];
-  try { existing = await api('/api/memory'); } catch (e) { toast(e.message, 'error'); return; }
-  const texts = new Set(existing.map(m => normMem(m.content)));
-  const titles = new Set(existing.map(m => titleMem(m.content)));
-  for (const r of records) {
-    const n = normMem(r.content), t = titleMem(r.content);
-    r.dup = texts.has(n) || (t.length >= 8 && titles.has(t));
-    texts.add(n); titles.add(t);
-  }
-  const choice = await memImportDialog(files, records, errors);
-  if (!choice) return;
-  const form = { category: $('#memCategory').value || 'note', priority: Number($('#memPriority').value) || 5,
-                 scope: $('#memScope').value || 'owner_only' };
-  const items = records.filter(r => !(choice.skipDup && r.dup)).map(r => ({
+  const form = { category: $('#memCategory').value === 'link' ? 'note' : ($('#memCategory').value || 'note'),
+                 priority: Number($('#memPriority').value) || 5, scope: $('#memScope').value || 'owner_only' };
+  const toItem = (r, choice) => ({
     category: r.category || (r.auto ? 'note' : form.category),
-    content: r.content,
+    content: r.content || null,
     priority: choice.priority !== 'auto' ? Number(choice.priority) : (r.priority ?? form.priority),
-    scope: choice.scope !== 'auto' ? choice.scope : (r.scope || (r.auto ? 'owner_only' : form.scope)),
+    scope: r.scope || (r.auto ? 'owner_only' : form.scope),
     pinned: !!r.pinned,
-  }));
+    url: r.url || null, link_title: r.link_title || null, link_note: r.link_note || null,
+    section: r.section || null,
+  });
+  const send = async (items, extra) => {
+    const sum = { added: 0, skipped: 0, invalid: 0, sections: {} };
+    for (let i = 0; i < items.length; i += 500) {
+      const res = await api('/api/memory/import', { method: 'POST', body: { items: items.slice(i, i + 500), ...extra } });
+      sum.added += res.added; sum.skipped += res.skipped; sum.invalid += res.invalid || 0;
+      for (const [k, v] of Object.entries(res.sections || {})) {
+        const t = sum.sections[k] || (sum.sections[k] = { total: 0, new: 0 });
+        t.total += v.total; t.new += v.new;
+      }
+    }
+    return sum;
+  };
+  // предпросмотр на сервере: дубли (текст, заголовок, адрес ссылки) и распределение по разделам — до записи
+  let preview;
+  try {
+    preview = await send(records.map(r => toItem(r, { priority: 'auto' })), { dry_run: true, skip_duplicates: true });
+  } catch (e) { toast(e.message, 'error'); return; }
+  let left = preview.added;  // первые «новые» по порядку — остальные помечаем дублями для подсчёта в окне
+  records.forEach(r => { r.dup = left-- <= 0; });
+  const choice = await memImportDialog(files, records, errors, preview);
+  if (!choice) return;
+  const items = records.map(r => toItem(r, choice));
   let added = 0, skipped = 0;
   try {
-    for (let i = 0; i < items.length; i += 500) {
-      const res = await api('/api/memory/import', { method: 'POST', body: { items: items.slice(i, i + 500), skip_duplicates: choice.skipDup } });
-      added += res.added; skipped += res.skipped;
-    }
-    toast(`В память добавлено: ${added}${skipped ? ` · пропущено дубликатов: ${skipped}` : ''}`, 'ok');
+    const res = await send(items, { skip_duplicates: choice.skipDup,
+                                    target_scope: choice.scope !== 'auto' ? choice.scope : null });
+    added = res.added; skipped = res.skipped;
+    toast(`В память добавлено: ${added}${skipped ? ` · пропущено дубликатов: ${skipped}` : ''}`
+      + `${res.invalid ? ` · отклонено: ${res.invalid}` : ''}`, 'ok');
   } catch (e) {
     toast(`Импорт не удался${added ? ` (успели добавить ${added})` : ''}: ${e.message}`, 'error');
   }
@@ -2465,6 +2628,58 @@ async function importMemoryFiles(fileList) {
 }
 
 $('#memImportBtn').addEventListener('click', () => $('#memImportInput').click());
+
+/** Экспорт «Долгой памяти»: весь архив или отдел, одним разделом / по уровням доступа / по категориям. */
+function memExportDialog() {
+  return new Promise(resolve => {
+    const overlay = document.createElement('div');
+    overlay.className = 'dlg-overlay';
+    overlay.innerHTML = `
+      <form class="dlg-card mem-import-card" role="dialog" aria-modal="true" aria-labelledby="meTitle">
+        <div class="dlg-head"><div class="dlg-icon">⤓</div><h3 id="meTitle">Экспорт «Долгой памяти»</h3></div>
+        <div class="grid-2 mi-opts">
+          <label class="field"><span>Отдел</span><select id="meScope">
+            <option value="">Все уровни</option>${SCOPE_OPTIONS}</select></label>
+          <label class="field"><span>Разделы в файле</span><select id="meSplit">
+            <option value="scope">По уровням доступа</option>
+            <option value="category">По категориям</option>
+            <option value="none">Одним списком</option></select></label>
+        </div>
+        <label class="check"><input type="checkbox" id="meLinks" /><span>Только ссылки</span></label>
+        <p class="mi-hint">В файле сохраняются отдел, категория, приоритет и поля ссылок каждой записи и метаданные
+          разделов — его можно загрузить обратно через «Импорт» без дублей.</p>
+        <div class="dlg-actions">
+          <button type="button" class="btn btn-ghost" data-act="cancel">Отмена</button>
+          <button type="submit" class="btn btn-primary">⤓ Скачать JSON</button>
+        </div>
+      </form>`;
+    $('#meScope', overlay).value = $('#memScopeFilter').value;
+    $('#meLinks', overlay).checked = $('#memLinksOnly').getAttribute('aria-pressed') === 'true';
+    const done = v => { overlay.remove(); document.removeEventListener('keydown', onKey, true); resolve(v); };
+    const onKey = e => { if (e.key === 'Escape') { e.stopPropagation(); done(null); } };
+    document.addEventListener('keydown', onKey, true);
+    $('[data-act="cancel"]', overlay).addEventListener('click', () => done(null));
+    overlay.addEventListener('mousedown', e => { if (e.target === overlay) done(null); });
+    $('form', overlay).addEventListener('submit', e => {
+      e.preventDefault();
+      done({ scope: $('#meScope', overlay).value, split: $('#meSplit', overlay).value, links: $('#meLinks', overlay).checked });
+    });
+    document.body.appendChild(overlay);
+    $('#meScope', overlay).focus();
+  });
+}
+
+$('#memExportBtn').addEventListener('click', async () => {
+  const c = await memExportDialog();
+  if (!c) return;
+  const q = new URLSearchParams({ split: c.split, sort: $('#memSort').value || 'access' });
+  if (c.scope) q.set('scope', c.scope);
+  if (c.links) q.set('links_only', 'true');
+  try {
+    const name = await downloadExport({ path: '/api/memory/export', query: '?' + q });
+    toast(`Сохранено: ${name}`, 'ok');
+  } catch (e) { toast(e.message, 'error'); }
+});
 $('#memImportInput').addEventListener('change', async e => {
   const list = [...e.target.files];
   e.target.value = '';
@@ -2632,3 +2847,68 @@ document.addEventListener('keydown', e => {
   }
   setInterval(loadModels, 60000);
 })();
+
+/* ─────────────────────── ссылка из сообщения → «Долгая память» ─────────────────────── */
+
+// function, а не const: вызывается из setMessageContent ещё до того, как выполнится конец файла
+function linksIn(text) {
+  return [...new Set((String(text || '').match(/https?:\/\/[^\s<>"'`\\)\]]+/gi) || [])
+    .map(u => u.replace(/[.,;:!?»]+$/, '')).filter(safeHttpUrl))];
+}
+
+/** Кнопку «🔗 Ссылку в память» показываем только у сообщений, где есть http(s)-ссылка. */
+function refreshLinkButton(node) {
+  $('.save-link', node)?.classList.toggle('hidden', !linksIn(node._raw).length);
+}
+
+function quickLinkDialog(urls) {
+  return new Promise(resolve => {
+    const overlay = document.createElement('div');
+    overlay.className = 'dlg-overlay';
+    overlay.innerHTML = `
+      <form class="dlg-card mem-import-card" role="dialog" aria-modal="true" aria-labelledby="qlTitle" autocomplete="off">
+        <div class="dlg-head"><div class="dlg-icon">🔗</div><h3 id="qlTitle">Ссылку в «Долгую память»</h3></div>
+        <label class="field"><span>Адрес</span>${urls.length > 1
+          ? `<select id="qlUrl">${urls.map(u => `<option>${escapeHtml(u)}</option>`).join('')}</select>`
+          : `<input type="url" id="qlUrl" value="${escapeHtml(urls[0])}" maxlength="2048" />`}</label>
+        <label class="field"><span>Заголовок</span><input type="text" id="qlTitleIn" maxlength="300" placeholder="Что по ссылке" /></label>
+        <label class="field"><span>Заметка</span><textarea id="qlNote" rows="3" maxlength="5000" placeholder="Зачем сохранена"></textarea></label>
+        <div class="grid-2 mi-opts">
+          <label class="field"><span>Уровень доступа</span><select id="qlScope">${SCOPE_OPTIONS}</select></label>
+          <label class="field"><span>Приоритет</span><select id="qlPr">${Array.from({ length: 10 }, (_, i) =>
+            `<option ${i + 1 === 5 ? 'selected' : ''}>${i + 1}</option>`).join('')}</select></label>
+        </div>
+        <div class="dlg-actions">
+          <button type="button" class="btn btn-ghost" data-act="cancel">Отмена</button>
+          <button type="submit" class="btn btn-primary">Сохранить</button>
+        </div>
+      </form>`;
+    const done = v => { overlay.remove(); document.removeEventListener('keydown', onKey, true); resolve(v); };
+    const onKey = e => { if (e.key === 'Escape') { e.stopPropagation(); done(null); } };
+    document.addEventListener('keydown', onKey, true);
+    $('[data-act="cancel"]', overlay).addEventListener('click', () => done(null));
+    overlay.addEventListener('mousedown', e => { if (e.target === overlay) done(null); });
+    $('form', overlay).addEventListener('submit', e => {
+      e.preventDefault();
+      const url = $('#qlUrl', overlay).value.trim();
+      if (!safeHttpUrl(url)) { toast('Только http:// или https://', 'error'); return; }
+      done({ category: 'link', url, link_title: $('#qlTitleIn', overlay).value.trim(),
+             link_note: $('#qlNote', overlay).value.trim(), scope: $('#qlScope', overlay).value,
+             priority: Number($('#qlPr', overlay).value) });
+    });
+    document.body.appendChild(overlay);
+    $('#qlTitleIn', overlay).focus();
+  });
+}
+
+async function quickSaveLink(text) {
+  const urls = linksIn(text);
+  if (!urls.length) { toast('В сообщении нет http(s)-ссылки', 'error'); return; }
+  const body = await quickLinkDialog(urls);
+  if (!body) return;
+  try {
+    await api('/api/memory', { method: 'POST', body });
+    toast(`Ссылка сохранена · ${scopeUi(body.scope).slice(0, 2).join(' ')}`, 'ok');
+    refreshMemoryCount();
+  } catch (e) { toast(e.message, 'error'); }
+}

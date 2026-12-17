@@ -1,5 +1,6 @@
 /* DARK чат — разбор JSON-файлов в записи «Долгой памяти».
- * Понимает три вида данных:
+ * Понимает четыре вида данных:
+ *   dark      — выгрузка «Долгой памяти» DARK (format "dark-memory-export"): разделы, отделы, ссылки;
  *   branches  — экспорт «Ветвящиеся заметки» (format "branch-notes-export" или поле departments);
  *   dossier   — досье и профили участников (массив объектов с name и story/status/isTraitor/…);
  *   generic   — всё остальное (строки, объекты с content, items/memories/records, произвольные объекты).
@@ -99,7 +100,7 @@
         const title = `[${section}] ${first.slice(0, 160)}${time ? ` · ${time}` : ''}`;
         const priority = acc.interpret ? 6 : 5;
         for (const content of split(title, acc.lines.join('\n'))) {
-          out.push({ category: 'note', content, priority, scope: 'owner_only', auto: true, key: title });
+          out.push({ category: 'note', content, priority, scope: 'owner_only', auto: true, key: title, section });
         }
       }
     }
@@ -150,14 +151,18 @@
       const title = `Досье: ${str(p.name)}`;
       return split(title, lines.join('\n')).map(content => ({
         category: 'dossier', content, priority: traitor ? 8 : 7, scope: 'trusted', auto: true,
-        key: title, traitor,
+        key: title, traitor, section: 'Досье',
       }));
     }).flat();
   }
 
   /* ───────── прочие JSON ───────── */
 
-  const CATS = ['fact', 'goal', 'principle', 'rule', 'context', 'note', 'dossier'];
+  const CATS = ['fact', 'goal', 'principle', 'rule', 'context', 'note', 'dossier', 'owner_brief', 'link'];
+  // отдел (видимость) из файла: наши значения и человеческие названия
+  const SCOPE_ALIAS = { all: 'all', public: 'all', 'чужие': 'all', 'для всех': 'all', trusted: 'trusted', svoi: 'trusted',
+    'свои': 'trusted', owner_only: 'owner_only', private: 'owner_only', secret: 'owner_only', 'секретно': 'owner_only' };
+  const scopeOf = v => SCOPE_ALIAS[str(v).toLowerCase()];
 
   function flatten(v, prefix = '', lines = [], depth = 0) {
     if (depth > 6) return lines;
@@ -172,6 +177,15 @@
   }
 
   function objRecord(o, fallbackTitle) {
+    const url = pick(o, ['url', 'href', 'link']);
+    if (/^https?:\/\//i.test(url) && !pick(o, ['content', 'text', 'memory', 'body'])) {
+      const rec = { category: 'link', content: '', url, link_title: pick(o, ['link_title', 'title', 'name', 'label']),
+                    link_note: pick(o, ['link_note', 'note', 'description', 'comment']), auto: false };
+      const pr = Number(o.priority);
+      if (pr >= 1 && pr <= 10) rec.priority = Math.round(pr);
+      if (scopeOf(o.scope || o.visibility || o.access)) rec.scope = scopeOf(o.scope || o.visibility || o.access);
+      return rec;
+    }
     const content = pick(o, ['content', 'text', 'memory', 'note', 'value', 'body', 'description']);
     if (content) {
       const title = pick(o, ['title', 'name', 'label', 'heading']);
@@ -180,9 +194,7 @@
       const pr = Number(o.priority);
       if (pr >= 1 && pr <= 10) rec.priority = Math.round(pr);
       if (o.pinned === true) rec.pinned = true;
-      const vis = str(o.scope || o.visibility).toLowerCase();
-      if (['all', 'public'].includes(vis)) rec.scope = 'all';
-      if (['owner_only', 'private'].includes(vis)) rec.scope = 'owner_only';
+      if (scopeOf(o.scope || o.visibility || o.access)) rec.scope = scopeOf(o.scope || o.visibility || o.access);
       return rec;
     }
     const title = pick(o, ['title', 'name', 'label', 'id']) || fallbackTitle;
@@ -216,6 +228,7 @@
       }
     } else if (str(list)) recs.push({ content: str(list), auto: false });
     return recs.flatMap(r => {
+      if (r.url) return [{ ...r, key: r.url }];
       const [first, ...rest] = r.content.split('\n');
       return split(first.slice(0, 200), rest.join('\n')).map(content => ({ ...r, content, key: first.slice(0, 200) }));
     });
@@ -223,9 +236,26 @@
 
   /* ───────── вход ───────── */
 
-  const KIND_LABEL = { branches: '«Ветвящиеся заметки»', dossier: 'Досье и профили', generic: 'Произвольный JSON' };
+  const KIND_LABEL = { dark: 'Выгрузка «Долгой памяти» DARK', branches: '«Ветвящиеся заметки»',
+    dossier: 'Досье и профили', generic: 'Произвольный JSON' };
+
+  /** Выгрузка DARK: каждая запись сохраняет отдел, категорию, приоритет и поля ссылки; раздел — для предпросмотра. */
+  function parseDark(data) {
+    return data.sections.filter(isObj).flatMap(sec => (Array.isArray(sec.items) ? sec.items : []).filter(isObj).map(i => {
+      const rec = { category: CATS.includes(i.category) ? i.category : 'note', content: str(i.content),
+                    priority: Number(i.priority) >= 1 && Number(i.priority) <= 10 ? Math.round(Number(i.priority)) : 5,
+                    scope: scopeOf(i.scope) || scopeOf(sec.scope) || 'owner_only', pinned: i.pinned === true, auto: true,
+                    section: str(sec.label) || str(sec.key) || 'Раздел' };
+      if (str(i.url)) Object.assign(rec, { url: str(i.url), link_title: str(i.link_title), link_note: str(i.link_note) });
+      rec.key = rec.url || rec.content.split('\n', 1)[0];
+      return rec;
+    })).filter(r => r.content || r.url);
+  }
 
   function parse(data, fileName = 'файл') {
+    if (isObj(data) && data.format === 'dark-memory-export' && Array.isArray(data.sections)) {
+      return { kind: 'dark', label: KIND_LABEL.dark, records: parseDark(data) };
+    }
     if (isObj(data) && (data.format === 'branch-notes-export' || 'departments' in data)) {
       return { kind: 'branches', label: KIND_LABEL.branches, records: parseBranches(data) };
     }

@@ -1,7 +1,7 @@
 """Кто сейчас пишет DARK и что ему можно видеть.
 
 Роль — как человек вошёл: owner (ТОЛЬКО вход Командира кодом из Telegram, либо локальный режим без ACCESS_CODE),
-friend (именной код или
+friend (ТОЛЬКО общее кодовое слово + код из Telegram; именные коды отключены) или
 вход «своего» через Telegram), guest (общий гостевой код + имя, которое ничего не подтверждает).
 Уровень доступа (tier) — что ему открыто; считается на сервере при каждом запросе:
   owner   — Командир, всё;
@@ -252,8 +252,8 @@ def resolve(code: Optional[str], name: str, session: Optional[str] = None) -> tu
     if rec is None:
         return None, "bad_code"
     if rec["role"] == "friend":
-        ensure_person_for_friend(rec["user_id"], rec["user_name"])
-        return _with_tier({"role": "friend", "user_id": rec["user_id"], "user_name": rec["user_name"] or "Свой"}), "ok"
+        # именные коды отключены: «свой» входит только кодовым словом + кодом из Telegram
+        return None, "bad_code"
     if not name:
         return None, "need_name"
     # даже «Silent Blade» или «Лиора» с гостевым кодом остаётся гостем: имя прав не даёт

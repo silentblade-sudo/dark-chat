@@ -208,13 +208,34 @@
       <div class="modal-body memory-layout">
         <div class="memory-list-col">
           <div class="memory-filters">
-            <input type="text" id="memSearch" placeholder="Поиск в памяти…" />
-            <select id="memFilter">
-              <option value="">Все категории</option>
-            </select>
-            <button type="button" class="btn btn-outline owner-only mem-import-btn" id="memImportBtn"
-                    title="Загрузить записи из JSON: «Ветвящиеся заметки», досье участников или любой другой JSON">⤒ Импорт JSON</button>
-            <input type="file" id="memImportInput" accept=".json,application/json" multiple hidden />
+            <input type="search" id="memSearch" placeholder="Поиск: текст, адрес, заметка…" aria-label="Поиск в памяти" />
+            <div class="mem-filter-row">
+              <select id="memFilter" aria-label="Категория">
+                <option value="">Все категории</option>
+              </select>
+              <select id="memScopeFilter" aria-label="Уровень доступа">
+                <option value="">Все уровни</option>
+                <option value="owner_only">🔒 Секретно</option>
+                <option value="trusted">🤝 Свои</option>
+                <option value="all">👁 Чужие / для всех</option>
+              </select>
+              <select id="memSort" aria-label="Сортировка" title="Сортировка: по доступу — «Секретно» → «Свои» → «Чужие», внутри по приоритету и свежести">
+                <option value="access">По доступу</option>
+                <option value="priority">По приоритету</option>
+                <option value="date_desc">Сначала новые</option>
+                <option value="date_asc">Сначала старые</option>
+                <option value="category">Категория, А–Я</option>
+              </select>
+            </div>
+            <div class="mem-tools">
+              <button type="button" class="mem-chip" id="memLinksOnly" aria-pressed="false">🔗 Только ссылки</button>
+              <span class="mem-count" id="memCount" aria-live="polite"></span>
+              <button type="button" class="btn btn-outline btn-sm owner-only" id="memExportBtn"
+                      title="Выгрузить память в JSON: весь архив, один отдел или по разделам">⤓ Экспорт</button>
+              <button type="button" class="btn btn-outline btn-sm owner-only mem-import-btn" id="memImportBtn"
+                      title="Загрузить записи из JSON: выгрузка DARK, «Ветвящиеся заметки», досье или любой другой JSON">⤒ Импорт</button>
+              <input type="file" id="memImportInput" accept=".json,application/json" multiple hidden />
+            </div>
           </div>
           <div class="memory-list" id="memoryList"></div>
         </div>
@@ -224,7 +245,21 @@
             <span>Категория</span>
             <select id="memCategory"></select>
           </label>
-          <label class="field">
+          <div class="mem-link-fields hidden" id="memLinkFields">
+            <label class="field">
+              <span>Адрес (URL) <b class="req">*</b></span>
+              <input type="url" id="memUrl" maxlength="2048" inputmode="url" placeholder="https://…" autocomplete="off" />
+            </label>
+            <label class="field">
+              <span>Заголовок</span>
+              <input type="text" id="memLinkTitle" maxlength="300" placeholder="Коротко: что по ссылке" />
+            </label>
+            <label class="field">
+              <span>Заметка</span>
+              <textarea id="memLinkNote" rows="3" maxlength="5000" placeholder="Зачем сохранена, что там важного"></textarea>
+            </label>
+          </div>
+          <label class="field" id="memContentField">
             <span>Содержание <b class="req">*</b></span>
             <textarea id="memContent" rows="8" placeholder="Например: Моя главная цель на год — выйти на доход 500к/мес через собственный продукт."></textarea>
             <small class="mem-counter" id="memCounter" aria-live="polite">0 символов</small>
@@ -238,7 +273,7 @@
             <select id="memScope">
               <option value="owner_only">🔒 Секретно — только Командир</option>
               <option value="trusted">🤝 Свои — Командир и подтверждённые</option>
-              <option value="all">👁 Для всех (без досье)</option>
+              <option value="all">👁 Чужие — для всех (без досье)</option>
             </select>
           </label>
           <label class="check">
@@ -269,8 +304,9 @@
         <h3 class="acc-h">🤝 Подтверждённые «свои»</h3>
         <p class="muted access-help">«Своим» DARK открыт полностью: архив, досье, разведданные (кроме «Секретно» и всего о
           Командире сверх разрешённого минимума). Остальным — гостям, людям со снятым статусом и «Предателям» по досье —
-          внутреннее закрыто. Статус проверяет сервер: имя, названное в чате, прав не даёт. «Свой» входит именным кодом или
-          кодом из Telegram на любом устройстве.</p>
+          внутреннее закрыто. Статус проверяет сервер: имя, названное в чате, прав не даёт. «Свой» входит с любого устройства:
+          имя + общее кодовое слово (TRUSTED_CODEWORD на сервере) → тебе в Telegram приходит запрос с кнопками
+          «Одобрить / Отклонить» → после одобрения код получает он сам (если привязан Telegram) или ты передаёшь его.</p>
         <p class="tg-note" id="tgNote"></p>
         <form class="code-form" id="personForm" autocomplete="off">
           <input type="text" id="personName" maxlength="40" placeholder="Имя нового «своего»" aria-label="Имя" required />
@@ -282,14 +318,10 @@
         <div class="code-list" id="deviceList"></div>
 
         <h3 class="acc-h">🔑 Коды доступа</h3>
-        <p class="muted access-help">Именной код — для «своего» (создаёт или дополняет его профиль). Гостевой код — один на
-          всех: гость называет имя, но остаётся гостем. Права Командира — только у ACCESS_CODE и входа Командира через Telegram.</p>
+        <p class="muted access-help">Гостевой код — один на всех: гость называет имя, но остаётся гостем (без памяти и
+          закрытых сведений). Именные коды отключены. Права Командира — только вход кодом из Telegram.</p>
         <form class="code-form" id="codeForm" autocomplete="off">
-          <select id="codeRole" aria-label="Тип кода">
-            <option value="friend">Свой · именной</option>
-            <option value="guest">Гостевой · общий</option>
-          </select>
-          <input type="text" id="codeName" maxlength="40" placeholder="Имя друга, например Лиора" aria-label="Имя" />
+          <input type="hidden" id="codeRole" value="guest" />
           <input type="text" id="codeValue" maxlength="64" placeholder="Код (пусто — сгенерировать)" aria-label="Код" />
           <button type="submit" class="btn btn-primary">＋ Создать</button>
         </form>

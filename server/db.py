@@ -65,6 +65,9 @@ CREATE TABLE IF NOT EXISTS memory_items (
     is_active         INTEGER NOT NULL DEFAULT 1,
     source_message_id INTEGER,
     scope             TEXT NOT NULL DEFAULT 'owner_only',
+    url               TEXT NOT NULL DEFAULT '',
+    link_title        TEXT NOT NULL DEFAULT '',
+    link_note         TEXT NOT NULL DEFAULT '',
     created_at        TEXT NOT NULL,
     updated_at        TEXT NOT NULL
 );
@@ -123,6 +126,11 @@ DEFAULT_TITLE = "Новый чат"
 # Видимость записи памяти: all — общие сведения (видят все, кроме досье), trusted — «свои» и Командир,
 # owner_only — «Секретно», только Командир
 MEMORY_SCOPES = ("all", "trusted", "owner_only")
+MEMORY_LINK_FIELDS = ("url", "link_title", "link_note")
+
+
+def _link(fields: dict[str, Any]) -> tuple[str, str, str]:
+    return tuple(str(fields.get(k) or "").strip() for k in MEMORY_LINK_FIELDS)  # type: ignore[return-value]
 
 
 def now() -> str:
@@ -269,6 +277,9 @@ def _migrate_multiuser(conn: sqlite3.Connection) -> None:
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(memory_items)").fetchall()}
     if "scope" not in cols:
         conn.execute("ALTER TABLE memory_items ADD COLUMN scope TEXT NOT NULL DEFAULT 'owner_only'")
+    for col in MEMORY_LINK_FIELDS:  # записи-ссылки: адрес, заголовок, заметка
+        if col not in cols:
+            conn.execute(f"ALTER TABLE memory_items ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
 
 
 def _prompt_hash(text: str) -> str:
@@ -564,25 +575,30 @@ def get_memory(item_id: int) -> Optional[dict[str, Any]]:
 
 def create_memory(category: str, content: str, priority: int = 5, pinned: bool = False,
                   is_active: bool = True, source_message_id: Optional[int] = None,
-                  scope: str = "owner_only") -> dict[str, Any]:
+                  scope: str = "owner_only", url: str = "", link_title: str = "",
+                  link_note: str = "") -> dict[str, Any]:
     ts = now()
     with get_conn() as conn:
         cur = conn.execute(
             """INSERT INTO memory_items (category, content, priority, pinned, is_active,
-                                         source_message_id, scope, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                                         source_message_id, scope, url, link_title, link_note, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (category, content.strip(), priority, int(pinned), int(is_active), source_message_id,
-             scope if scope in MEMORY_SCOPES else "owner_only", ts, ts),
+             scope if scope in MEMORY_SCOPES else "owner_only",
+             *_link({"url": url, "link_title": link_title, "link_note": link_note}), ts, ts),
         )
         new_id = cur.lastrowid
     return get_memory(new_id)  # type: ignore[return-value]
 
 
 def update_memory(item_id: int, fields: dict[str, Any]) -> Optional[dict[str, Any]]:
-    allowed = {"category", "content", "priority", "pinned", "is_active", "scope"}
+    allowed = {"category", "content", "priority", "pinned", "is_active", "scope", *MEMORY_LINK_FIELDS}
     data = {k: v for k, v in fields.items() if k in allowed and v is not None}
     if data.get("scope") not in (None, *MEMORY_SCOPES):
         data.pop("scope")
+    for k in MEMORY_LINK_FIELDS:
+        if k in data:
+            data[k] = str(data[k]).strip()
     for k in ("pinned", "is_active"):
         if k in data:
             data[k] = int(bool(data[k]))
@@ -670,10 +686,12 @@ def create_memories(items: list[dict[str, Any]]) -> int:
     ts = now()
     with get_conn() as conn:
         conn.executemany(
-            """INSERT INTO memory_items (category, content, priority, pinned, is_active, scope, created_at, updated_at)
-               VALUES (?, ?, ?, ?, 1, ?, ?, ?)""",
+            """INSERT INTO memory_items (category, content, priority, pinned, is_active, scope, url, link_title,
+                                         link_note, created_at, updated_at)
+               VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)""",
             [(it["category"], it["content"].strip(), int(it.get("priority", 5)), int(bool(it.get("pinned"))),
-              it.get("scope") if it.get("scope") in MEMORY_SCOPES else "owner_only", ts, ts) for it in items],
+              it.get("scope") if it.get("scope") in MEMORY_SCOPES else "owner_only", *_link(it), ts, ts)
+             for it in items],
         )
     return len(items)
 

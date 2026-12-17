@@ -40,7 +40,8 @@ MESSAGE_FIELDS = {"id": None, "session_id": None, "role": None, "content": "", "
                   "attachments": "", "created_at": None}
 MEMORY_FIELDS = {"id": None, "category": "fact", "content": "", "priority": 5, "pinned": False,
                  "is_active": True, "source_message_id": None, "scope": "owner_only",  # старые записи — личные
-                 "created_at": None, "updated_at": None}
+                 "url": "", "link_title": "", "link_note": "", "created_at": None, "updated_at": None}
+MEMORY_LINK_FIELDS = ("url", "link_title", "link_note")
 ACTIVITY_FIELDS = {"id": None, "timestamp": None, "user_id": None, "user_name": "", "role": "guest",
                    "chat_id": None, "user_message": "", "assistant_reply": "", "is_incident": False,
                    "incident_reason": "", "incident_source": "", "reviewed_by_owner": False}
@@ -555,21 +556,27 @@ def get_memory(item_id: int) -> Optional[dict[str, Any]]:
 
 def create_memory(category: str, content: str, priority: int = 5, pinned: bool = False,
                   is_active: bool = True, source_message_id: Optional[int] = None,
-                  scope: str = "owner_only") -> dict[str, Any]:
+                  scope: str = "owner_only", url: str = "", link_title: str = "",
+                  link_note: str = "") -> dict[str, Any]:
     fb = _fb()
     ts = now()
     item = {"id": fb.next_id("memory"), "category": category, "content": content.strip(), "priority": priority,
             "pinned": bool(pinned), "is_active": bool(is_active), "source_message_id": source_message_id,
-            "scope": scope if scope in MEMORY_SCOPES else "owner_only", "created_at": ts, "updated_at": ts}
+            "scope": scope if scope in MEMORY_SCOPES else "owner_only", "url": (url or "").strip(),
+            "link_title": (link_title or "").strip(), "link_note": (link_note or "").strip(),
+            "created_at": ts, "updated_at": ts}
     fb.put(f"memory/{_ikey(item['id'])}", item)
     return get_memory(item["id"])  # type: ignore[return-value]
 
 
 def update_memory(item_id: int, fields: dict[str, Any]) -> Optional[dict[str, Any]]:
-    allowed = {"category", "content", "priority", "pinned", "is_active", "scope"}
+    allowed = {"category", "content", "priority", "pinned", "is_active", "scope", *MEMORY_LINK_FIELDS}
     data = {k: v for k, v in fields.items() if k in allowed and v is not None}
     if data.get("scope") not in (None, *MEMORY_SCOPES):
         data.pop("scope")
+    for k in MEMORY_LINK_FIELDS:
+        if k in data:
+            data[k] = str(data[k]).strip()
     for k in ("pinned", "is_active"):
         if k in data:
             data[k] = bool(data[k])
@@ -638,6 +645,7 @@ def create_memories(items: list[dict[str, Any]]) -> int:
             "id": iid, "category": it["category"], "content": it["content"].strip(),
             "priority": int(it.get("priority", 5)), "pinned": bool(it.get("pinned")), "is_active": True,
             "source_message_id": None, "scope": it.get("scope") if it.get("scope") in MEMORY_SCOPES else "owner_only",
+            **{k: str(it.get(k) or "").strip() for k in MEMORY_LINK_FIELDS},
             "created_at": ts, "updated_at": ts}
     fb.patch("memory", patch)
     return len(items)

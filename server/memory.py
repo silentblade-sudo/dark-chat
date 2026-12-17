@@ -9,7 +9,8 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Iterable
+from typing import Any, Iterable, Optional
+from urllib.parse import urlsplit
 
 from . import config, db
 
@@ -22,6 +23,7 @@ CATEGORY_LABELS = {
     "note": "Заметка",
     "dossier": "Досье",
     "owner_brief": "Минимум о Командире",
+    "link": "Ссылка",
 }
 
 # Что никогда не уходит «остальным» (гостям, «Предателям», снятым с доверия), даже с видимостью «Для всех»
@@ -114,3 +116,89 @@ def format_memory_block(items: list[dict[str, Any]], audience: str = "owner") ->
         secret = " 🔒" if audience == "owner" and item.get("scope") == "owner_only" else ""
         lines.append(f"- [{label}{mark}{secret}] {item['content']}")
     return "\n".join(lines)
+
+
+# ───────────────────────── ссылки ─────────────────────────
+
+LINK_FIELDS = ("url", "link_title", "link_note")
+URL_MAX = 2048
+
+
+def clean_url(raw: Optional[str]) -> Optional[str]:
+    """Только http:// и https:// с адресом сайта. javascript:, data:, file:, vbscript: и прочее — None.
+    Пробелы и управляющие символы внутри адреса не допускаются (ими маскируют схему)."""
+    url = (raw or "").strip()
+    if not url or len(url) > URL_MAX or re.search(r"[\x00-\x20\x7f<>\"'`\\]", url):
+        return None
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None
+    if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
+        return None
+    return url
+
+
+URL_IN_TEXT = re.compile(r"https?://[^\s<>\"'`\\)\]]+", re.IGNORECASE)
+
+
+def link_content(url: str, title: str = "", note: str = "") -> str:
+    """Текст записи-ссылки: по нему работают поиск и отбор памяти в контекст DARK."""
+    head = f"Ссылка: {title.strip()} — {url}" if title.strip() else f"Ссылка: {url}"
+    return f"{head}\n{note.strip()}" if note.strip() else head
+
+
+# ───────────────────────── фильтры, сортировка, разделы ─────────────────────────
+
+SCOPE_ORDER = {"owner_only": 0, "trusted": 1, "all": 2}
+SCOPE_LABELS = {"owner_only": "🔒 Секретно", "trusted": "🤝 Свои", "all": "👁 Чужие / Для всех"}
+SORTS = ("access", "priority", "date_desc", "date_asc", "category")
+
+
+def filter_items(items: list[dict[str, Any]], scope: Optional[str] = None, category: Optional[str] = None,
+                 links_only: bool = False, q: Optional[str] = None) -> list[dict[str, Any]]:
+    """Совместный фильтр: видимость + категория + «только ссылки» + поиск (текст, адрес, заголовок, заметка)."""
+    ql = (q or "").strip().casefold()
+    out = []
+    for m in items:
+        if scope and m.get("scope") != scope:
+            continue
+        if category and m.get("category") != category:
+            continue
+        if links_only and not (m.get("category") == "link" or m.get("url")):
+            continue
+        if ql and ql not in " ".join(str(m.get(k) or "") for k in ("content", *LINK_FIELDS)).casefold():
+            continue
+        out.append(m)
+    return out
+
+
+def sort_items(items: list[dict[str, Any]], sort: str = "access") -> list[dict[str, Any]]:
+    """access — «Секретно» → «Свои» → «Чужие», внутри: приоритет ↓, затем свежесть ↓;
+    priority — приоритет ↓, свежесть ↓; date_desc / date_asc — по времени изменения;
+    category — по названию категории, затем по алфавиту текста."""
+    fresh = lambda m: (m.get("updated_at") or m.get("created_at") or "", int(m.get("id") or 0))  # noqa: E731
+    items = sorted(items, key=fresh, reverse=True)  # устойчивая сортировка: свежесть — последний ключ
+    if sort == "priority":
+        return sorted(items, key=lambda m: -int(m.get("priority") or 0))
+    if sort == "date_desc":
+        return items
+    if sort == "date_asc":
+        return items[::-1]
+    if sort == "category":
+        items = sorted(items, key=lambda m: (m.get("link_title") or m.get("content") or "").casefold())
+        return sorted(items, key=lambda m: CATEGORY_LABELS.get(m.get("category"), m.get("category") or "").casefold())
+    return sorted(items, key=lambda m: (SCOPE_ORDER.get(m.get("scope"), 9), -int(m.get("priority") or 0)))
+
+
+def sections(items: list[dict[str, Any]], split: str = "none") -> list[dict[str, Any]]:
+    """Разделы выгрузки: none — один раздел; scope — по уровню доступа; category — по категориям."""
+    if split == "scope":
+        keys = sorted({m.get("scope") for m in items}, key=lambda s: SCOPE_ORDER.get(s, 9))
+        return [{"key": f"scope:{k}", "label": SCOPE_LABELS.get(k, k), "scope": k, "category": None,
+                 "items": [m for m in items if m.get("scope") == k]} for k in keys]
+    if split == "category":
+        keys = sorted({m.get("category") for m in items}, key=lambda c: CATEGORY_LABELS.get(c, c).casefold())
+        return [{"key": f"category:{k}", "label": CATEGORY_LABELS.get(k, k), "scope": None, "category": k,
+                 "items": [m for m in items if m.get("category") == k]} for k in keys]
+    return [{"key": "all", "label": "Все записи", "scope": None, "category": None, "items": items}]

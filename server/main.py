@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import hashlib
+import hmac
 import json
 import logging
 import mimetypes
@@ -24,7 +25,8 @@ from pydantic import AfterValidator, BaseModel, Field
 
 from . import activity, attachments as att_mod, auth, config, db, llm, telegram
 from .attachments import Attachment, AttachmentError
-from .memory import CATEGORY_LABELS, format_memory_block, select_memory, visible as memory_visible
+from .memory import (CATEGORY_LABELS, LINK_FIELDS, clean_url, filter_items, format_memory_block, link_content,
+                     sections as memory_sections, select_memory, sort_items, visible as memory_visible)
 from .speech import clean_for_speech
 from .prompts import (TRUSTED_STYLE, ANALYSIS_INSTRUCTIONS, CASUAL_INSTRUCTIONS, CHAT_SUMMARY_HEADER, CLASSIFY_SYSTEM,
                       COMPACT_SYSTEM, CONFLICT_INSTRUCTIONS, CORE_RULES, GEMINI_RULES, STYLE_REMINDER, SUMMARIZE_SYSTEM,
@@ -53,6 +55,13 @@ async def lifespan(_: FastAPI):
         log.warning("ACCESS_CODE задан, но вход Командира через Telegram не настроен (TELEGRAM_BOT_TOKEN, "
                     "OWNER_TELEGRAM_CHAT_ID). Права Командира выдаются ТОЛЬКО по коду из Telegram — "
                     "пока это не настроено, войти Командиром нельзя.")
+    telegram.on_reject = auth.LIMITER.fail  # отклонённый Командиром вход — в общий лимит попыток IP
+    poller = None
+    if telegram.enabled() and config.ACCESS_CODE:
+        if telegram.webhook_url():
+            await telegram.setup_webhook()
+        elif config.TELEGRAM_POLLING:
+            poller = asyncio.create_task(telegram.poll_forever())
     log.info("Хранилище: %s", "Firebase" if db.STORAGE == "firebase" else f"SQLite {config.DB_PATH}"
              + (" (АВАРИЙНО, временный каталог)" if db.DB_FALLBACK else ""))
     log.info("БД: %s | Ollama: %s | модель по умолчанию: %s | Gemini: %s | код доступа: %s",
@@ -60,6 +69,8 @@ async def lifespan(_: FastAPI):
              llm.default_model(), ", ".join(f"{m['name']} ({m['provider']})" for m in llm.cloud_models()) or "выключено",
              "включён" if config.ACCESS_CODE else "нет")
     yield
+    if poller:
+        poller.cancel()
 
 
 app = FastAPI(title="DARK чат", version="1.0.0", lifespan=lifespan)
@@ -73,7 +84,7 @@ class AccessCodeGuard:
     Все /api/... (кроме входа) требуют кода или токена устройства. Подбор: auth.LIMITER — после
     AUTH_MAX_FAILS неверных попыток с одного IP блокировка на AUTH_LOCK_SECONDS (429)."""
 
-    PUBLIC = {"/api/auth/status", "/api/auth/otp/request", "/api/auth/otp/verify"}
+    PUBLIC = {"/api/auth/status", "/api/auth/otp/request", "/api/auth/otp/verify", "/api/telegram/webhook"}
 
     def __init__(self, app: Any) -> None:
         self.app = app
@@ -166,9 +177,15 @@ def _memory_text(v: Any) -> Any:
 MemoryText = Annotated[str, AfterValidator(_memory_text)]
 
 
+LinkText = Annotated[Optional[str], Field(None, max_length=2048)]
+
+
 class MemoryIn(BaseModel):
     category: str = "fact"
-    content: MemoryText
+    content: Optional[MemoryText] = None  # у ссылки можно не задавать: сервер соберёт из адреса и заметки
+    url: LinkText = None
+    link_title: Optional[str] = Field(None, max_length=300)
+    link_note: Optional[str] = Field(None, max_length=5000)
     priority: int = Field(5, ge=1, le=10)
     pinned: bool = False
     is_active: bool = True
@@ -184,11 +201,14 @@ class MemoryUpdate(BaseModel):
     pinned: Optional[bool] = None
     is_active: Optional[bool] = None
     scope: Optional[Literal["all", "trusted", "owner_only"]] = None
+    url: LinkText = None
+    link_title: Optional[str] = Field(None, max_length=300)
+    link_note: Optional[str] = Field(None, max_length=5000)
 
 
 class AccessCodeIn(BaseModel):
     user_name: str = Field("", max_length=40)
-    role: Literal["friend", "guest"] = "friend"
+    role: Literal["friend", "guest"] = "guest"
     code: Optional[str] = Field(None, max_length=64)  # пусто — сгенерировать
 
 
@@ -239,17 +259,21 @@ async def auth_status(request: Request) -> dict[str, Any]:
     if user is None:
         return {"required": True, "ok": False, "authenticated": False, "require_name": status == "need_name",
                 "session_expired": status == "bad_session", "role": None, "user_id": None, "user_name": None,
-                "telegram_login": telegram.enabled()}
+                "telegram_login": telegram.enabled(),
+                "trusted_login": bool(telegram.enabled() and config.TRUSTED_CODEWORD and config.OWNER_TELEGRAM_CHAT_ID)}
     return {"required": True, "ok": True, "authenticated": True, "require_name": False, **user,
             "role_label": auth.ROLE_LABELS[user["role"]], "tier_label": auth.TIER_LABELS[auth.tier(user)],
             "via_session": bool(session and auth.session_token_of(request.scope.get("headers") or [])
-                                and not code), "telegram_login": telegram.enabled()}
+                                and not code), "telegram_login": telegram.enabled(),
+                "trusted_login": bool(telegram.enabled() and config.TRUSTED_CODEWORD and config.OWNER_TELEGRAM_CHAT_ID)}
 
 
 # ───────────────────────── вход с другого устройства: код из Telegram ─────────────────────────
 
 class OtpRequestIn(BaseModel):
     who: str = Field(min_length=1, max_length=40)
+    codeword: Optional[str] = Field(None, max_length=100)  # общее кодовое слово «своих»; Командиру не нужно
+    device: str = Field("", max_length=300)
 
 
 class OtpVerifyIn(BaseModel):
@@ -259,6 +283,8 @@ class OtpVerifyIn(BaseModel):
 
 
 OTP_SENT = "Если профиль привязан к Telegram, код уже отправлен. Он действует несколько минут."
+OTP_ASKED = ("Запрос отправлен Командиру. Код придёт после его одобрения — в твой Telegram, если он привязан, "
+             "или от самого Командира. Код действует несколько минут.")
 
 
 @app.post("/api/auth/otp/request")
@@ -269,12 +295,19 @@ async def otp_request(body: OtpRequestIn, request: Request) -> dict[str, Any]:
         raise HTTPException(400, "Вход через Telegram не настроен на сервере")
     if _guard_blocked(request):
         raise HTTPException(429, LOCKED)
-    ok, why = await telegram.request_code(auth.clean_name(body.who))
+    who = auth.clean_name(body.who)
+    ctx = {"ip": _guard_key(request), "ua": (body.device or request.headers.get("user-agent") or "")[:300]}
+    owner = telegram.is_owner_alias(who)
+    ok, why = await telegram.request_code(who, body.codeword, ctx)
     if not ok:
         log.info("Код входа не отправлен (%s)", why)
-        if why == "профиль не найден или Telegram не привязан":
+        if why == "bad_codeword":  # кодовое слово — общий секрет «своих»: каждая ошибка — в лимит
+            _guard_instance_fail(request)
+            raise HTTPException(401, "Кодовое слово неверное — вход отклонён")
+        if why == "unknown":
             _guard_instance_fail(request)  # перебор имён тормозим так же, как перебор кодов
-    return {"ok": True, "message": OTP_SENT}
+    return {"ok": True, "message": OTP_SENT if owner else OTP_ASKED, "needs_approval":
+            not owner and config.TRUSTED_LOGIN_APPROVAL}
 
 
 @app.post("/api/auth/otp/verify")
@@ -284,29 +317,44 @@ async def otp_verify(body: OtpVerifyIn, request: Request) -> dict[str, Any]:
         raise HTTPException(400, "Вход через Telegram не настроен на сервере")
     if _guard_blocked(request):
         raise HTTPException(429, LOCKED)
-    prof = telegram.verify_code(auth.clean_name(body.who), body.code)
+    prof, why = telegram.verify_code(auth.clean_name(body.who), body.code)
+    if why == "pending":  # код верный, но Командир ещё не нажал «Одобрить»
+        raise HTTPException(403, "Командир ещё не одобрил вход. Подожди и введи код снова.")
     if prof is None:
         _guard_instance_fail(request)
+        if why == "rejected":
+            raise HTTPException(403, "Вход отклонён Командиром")
         raise HTTPException(401, "Код неверный или истёк — запроси новый")
     user = auth.owner_user() if prof["role"] == "owner" else {
         "role": "friend", "user_id": prof["user_id"], "user_name": prof["user_name"]}
     device = (body.device or request.headers.get("user-agent") or "")[:200]
     token = auth.new_session(user, device)
-    if prof["role"] == "owner":  # Командира предупреждаем о каждом новом устройстве
-        await telegram.send(config.OWNER_TELEGRAM_CHAT_ID, "DARK · новый вход Командира с устройства: "
-                            f"{_device_label(device)}. Если это не ты — отзови вход в «Доступ и коды».")
+    who_text = config.OWNER_NAME if prof["role"] == "owner" else prof["user_name"]
+    # о каждом входе — Командиру: кто, роль, устройство, IP, время
+    await telegram.send(config.OWNER_TELEGRAM_CHAT_ID, telegram.report(
+        f"✅ DARK · вход выполнен: {who_text} ({auth.ROLE_LABELS[prof['role']]})", who_text,
+        {"ip": _guard_key(request), "ua": device}, "не требуется" if prof["role"] == "owner" else "✅ верное",
+        "Если это не так — отзови вход в «Доступ и коды»."))
     full = auth._with_tier(user)
     return {"ok": True, "token": token, **full, "role_label": auth.ROLE_LABELS[full["role"]],
             "tier_label": auth.TIER_LABELS[auth.tier(full)]}
 
 
-def _device_label(ua: str) -> str:
-    ua = ua or ""
-    os_ = next((n for k, n in (("Android", "Android"), ("iPhone", "iPhone"), ("iPad", "iPad"), ("Windows", "Windows"),
-                               ("Mac OS", "macOS"), ("Linux", "Linux")) if k in ua), "устройство")
-    br = next((n for k, n in (("Edg/", "Edge"), ("OPR/", "Opera"), ("YaBrowser", "Яндекс"), ("Firefox", "Firefox"),
-                               ("Chrome", "Chrome"), ("Safari", "Safari")) if k in ua), "браузер")
-    return f"{os_} · {br}"
+_device_label = telegram.device_label
+
+
+@app.post("/api/telegram/webhook")
+async def telegram_webhook(request: Request) -> dict[str, bool]:
+    """Публичный: обновления бота (кнопки «Одобрить»/«Отклонить», команды). Принимается только с секретом,
+    который сервер сам передал Telegram в setWebhook."""
+    secret = request.headers.get("x-telegram-bot-api-secret-token") or ""
+    if not telegram.enabled() or not hmac.compare_digest(secret, telegram.webhook_secret()):
+        raise HTTPException(403, "forbidden")
+    try:
+        await telegram.handle_update(await request.json())
+    except Exception:  # noqa: BLE001 — Telegram повторяет запрос при ошибке, не зацикливаем
+        log.exception("Telegram webhook: ошибка обработки")
+    return {"ok": True}
 
 
 @app.post("/api/auth/logout")
@@ -463,15 +511,22 @@ async def tts(body: TTSRequest) -> Response:
 
 class MemoryImportItem(BaseModel):
     category: str = "note"
-    content: MemoryText
+    content: Optional[MemoryText] = None
     priority: int = Field(5, ge=1, le=10)
     pinned: bool = False
     scope: Literal["all", "trusted", "owner_only"] = "owner_only"
+    url: LinkText = None
+    link_title: Optional[str] = Field(None, max_length=300)
+    link_note: Optional[str] = Field(None, max_length=5000)
+    section: Optional[str] = Field(None, max_length=200)  # раздел из файла — только для предпросмотра
 
 
 class MemoryImportIn(BaseModel):
     items: list[MemoryImportItem] = Field(max_length=5000)
     skip_duplicates: bool = True
+    # принудительный отдел: все записи получают эту видимость, что бы ни было в файле
+    target_scope: Optional[Literal["all", "trusted", "owner_only"]] = None
+    dry_run: bool = False  # только посчитать: сколько новых, дублей, отклонённых и как легли по разделам
 
 
 def _memory_title(text: str) -> str:
@@ -483,28 +538,53 @@ def _memory_norm(text: str) -> str:
 
 
 @app.post("/api/memory/import")
-async def memory_import(body: MemoryImportIn) -> dict[str, int]:
-    """Пакетный импорт записей (из JSON-файлов в окне «Долгая память»). Дубликаты — по тексту или заголовку."""
+async def memory_import(body: MemoryImportIn) -> dict[str, Any]:
+    """Пакетный импорт записей (из JSON-файлов в окне «Долгая память»). Дубликаты — по тексту, заголовку
+    или адресу ссылки. target_scope — принудительный отдел; dry_run — предпросмотр без записи."""
     _require_owner()
-    total = sum(len(it.content) for it in body.items)
+    total = sum(len(it.content or "") + len(it.link_note or "") for it in body.items)
     if total > config.MEMORY_IMPORT_MAX_CHARS:
         raise HTTPException(413, f"Слишком большой импорт: {total:,} символов, можно до "
                                  f"{config.MEMORY_IMPORT_MAX_CHARS:,}. Раздели файл на части.".replace(",", " "))
     existing = db.list_memory()
     seen_text = {_memory_norm(m["content"]) for m in existing}
     seen_title = {_memory_title(m["content"]) for m in existing}
-    fresh, skipped = [], 0
+    seen_url = {(m.get("url") or "").rstrip("/").casefold() for m in existing if m.get("url")}
+    fresh, skipped, invalid = [], 0, 0
+    by_section: dict[str, dict[str, int]] = {}
     for it in body.items:
         _check_category(it.category)
-        norm, title = _memory_norm(it.content), _memory_title(it.content)
-        if body.skip_duplicates and (norm in seen_text or (len(title) >= 8 and title in seen_title)):
+        rec = it.model_dump(exclude={"section"})
+        if body.target_scope:
+            rec["scope"] = body.target_scope
+        if it.url or it.category == "link":
+            url = clean_url(it.url)
+            if not url:  # javascript:, data: и прочее — не импортируем
+                invalid += 1
+                continue
+            rec.update(category="link", url=url, link_title=" ".join((it.link_title or "").split())[:300],
+                       link_note=(it.link_note or "").strip(), content=link_content(url, it.link_title or "", it.link_note or ""))
+        if not rec.get("content"):
+            invalid += 1
+            continue
+        sec = by_section.setdefault(it.section or CATEGORY_LABELS.get(rec["category"], rec["category"]),
+                                    {"total": 0, "new": 0})
+        sec["total"] += 1
+        norm, title = _memory_norm(rec["content"]), _memory_title(rec["content"])
+        url_key = (rec.get("url") or "").rstrip("/").casefold()
+        if body.skip_duplicates and (norm in seen_text or (len(title) >= 8 and title in seen_title)
+                                     or (url_key and url_key in seen_url)):
             skipped += 1
             continue
         seen_text.add(norm)
         seen_title.add(title)
-        fresh.append(it.model_dump())
-    added = db.create_memories(fresh)
-    return {"added": added, "skipped": skipped, "total": len(body.items)}
+        if url_key:
+            seen_url.add(url_key)
+        sec["new"] += 1
+        fresh.append(rec)
+    added = len(fresh) if body.dry_run else db.create_memories(fresh)
+    return {"added": added, "skipped": skipped, "invalid": invalid, "total": len(body.items),
+            "dry_run": body.dry_run, "sections": by_section}
 
 
 @app.get("/api/memory/categories")
@@ -556,6 +636,9 @@ async def admin_codes_create(body: AccessCodeIn) -> dict[str, Any]:
     _require_owner()
     if not config.ACCESS_CODE:
         raise HTTPException(400, "Сначала задай ACCESS_CODE Командира — без него вход свободный и коды не нужны")
+    if body.role == "friend":
+        raise HTTPException(422, "Именные коды отключены: «свои» входят общим кодовым словом и кодом из Telegram. "
+                                 "Подтверди человека в разделе «Свои».")
     name = auth.clean_name(body.user_name)
     if body.role == "friend" and not name:
         raise HTTPException(422, "Для именного кода нужно имя друга")
@@ -878,18 +961,65 @@ async def memory_list(
     q: Optional[str] = Query(None),
     category: Optional[str] = Query(None),
     active_only: bool = Query(False),
+    scope: Optional[Literal["owner_only", "trusted", "all"]] = Query(None),
+    links_only: bool = Query(False),
+    sort: Literal["access", "priority", "date_desc", "date_asc", "category"] = Query("access"),
 ) -> list[dict[str, Any]]:
-    items = db.list_memory(q=q or None, category=category or None, active_only=active_only)
-    # тот же серверный фильтр, что и для контекста модели: «своим» — без «Секретно», остальным — только общее
-    return memory_visible(items, auth.tier())
+    """Фильтры работают вместе: поиск (в т.ч. по адресу и заметке ссылки), категория, видимость, «только ссылки»."""
+    items = db.list_memory(category=category or None, active_only=active_only)
+    # тот же серверный фильтр, что и для контекста модели: «своим» — без «Секретно», гостям — ничего
+    items = memory_visible(items, auth.tier())
+    return sort_items(filter_items(items, scope=scope, links_only=links_only, q=q), sort)
+
+
+@app.get("/api/memory/export")
+async def memory_export(
+    scope: Optional[Literal["owner_only", "trusted", "all"]] = Query(None),
+    split: Literal["none", "scope", "category"] = Query("none"),
+    category: Optional[str] = Query(None),
+    links_only: bool = Query(False),
+    sort: Literal["access", "priority", "date_desc", "date_asc", "category"] = Query("access"),
+) -> Response:
+    """Выгрузка «Долгой памяти» в JSON: весь архив или один отдел (уровень доступа), по разделам
+    (scope / category) с метаданными раздела. Формат понимает импорт в окне «Долгая память»."""
+    _require_owner()
+    items = sort_items(filter_items(db.list_memory(category=category or None), scope=scope, links_only=links_only), sort)
+    keys = ("category", "content", "priority", "pinned", "is_active", "scope", *LINK_FIELDS, "created_at", "updated_at")
+    secs = [{**{k: v for k, v in sec.items() if k != "items"}, "count": len(sec["items"]),
+             "items": [{k: m.get(k) for k in keys} for m in sec["items"]]} for sec in memory_sections(items, split)]
+    payload = {"format": "dark-memory-export", "version": 2, "exported_at": db.now(), "app": "DARK чат",
+               "filter": {"scope": scope, "split": split, "category": category, "links_only": links_only},
+               "total": len(items), "sections": secs}
+    name = f"dark-memory-{scope or 'all'}{'-' + split if split != 'none' else ''}-{time.strftime('%Y%m%d-%H%M')}.json"
+    return Response(json.dumps(payload, ensure_ascii=False, indent=1), media_type="application/json",
+                    headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
 
 @app.post("/api/memory", status_code=201)
 async def memory_create(body: MemoryIn) -> dict[str, Any]:
     _require_owner()
     _check_category(body.category)
-    return db.create_memory(body.category, body.content, body.priority, body.pinned,
-                            body.is_active, body.source_message_id, scope=body.scope)
+    link = _link_fields(body.category, body.url, body.link_title, body.link_note)
+    content = link_content(link["url"], link["link_title"], link["link_note"]) if link["url"] else body.content
+    if not content:
+        raise HTTPException(422, "Пустая запись")
+    return db.create_memory(link.get("category") or body.category, content, body.priority, body.pinned,
+                            body.is_active, body.source_message_id, scope=body.scope,
+                            url=link["url"], link_title=link["link_title"], link_note=link["link_note"])
+
+
+def _link_fields(category: Optional[str], url: Optional[str], title: Optional[str],
+                 note: Optional[str]) -> dict[str, str]:
+    """Поля ссылки: адрес строго http(s). Категория «Ссылка» без адреса или с опасной схемой — 422."""
+    raw = (url or "").strip()
+    if not raw and category != "link":
+        return {"url": "", "link_title": "", "link_note": ""}
+    clean = clean_url(raw)
+    if not clean:
+        raise HTTPException(422, "Адрес ссылки: только http:// или https:// с адресом сайта "
+                                 "(javascript:, data: и другие схемы запрещены)")
+    return {"url": clean, "link_title": " ".join((title or "").split())[:300],
+            "link_note": (note or "").strip()[:5000], "category": "link"}
 
 
 @app.post("/api/memory/from-message/{message_id}", status_code=201)
@@ -906,7 +1036,19 @@ async def memory_from_message(message_id: int, category: str = "note") -> dict[s
 async def memory_update(item_id: int, body: MemoryUpdate) -> dict[str, Any]:
     _require_owner()
     _check_category(body.category)
-    item = db.update_memory(item_id, body.model_dump(exclude_unset=True))
+    fields = body.model_dump(exclude_unset=True)
+    cur = db.get_memory(item_id)
+    if not cur:
+        raise HTTPException(404, "Запись не найдена")
+    category = fields.get("category") or cur["category"]
+    if category == "link" or any(k in fields for k in LINK_FIELDS):
+        merged = {k: fields[k] if k in fields else cur.get(k) for k in LINK_FIELDS}
+        link = _link_fields(category, merged["url"], merged["link_title"], merged["link_note"])
+        fields.update({k: link[k] for k in LINK_FIELDS})
+        if link["url"]:
+            fields["category"] = "link"
+            fields["content"] = link_content(link["url"], link["link_title"], link["link_note"])
+    item = db.update_memory(item_id, fields)
     if not item:
         raise HTTPException(404, "Запись не найдена")
     return item
