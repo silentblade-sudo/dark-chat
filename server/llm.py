@@ -573,7 +573,9 @@ async def _cloud_stream(model: str, system: str, history: list[dict[str, Any]],
         yield ("error", "Gemini не настроен: добавь GEMINI_API_KEY в .env и перезапусти сервер "
                         "(и установи пакет: pip install google-genai).")
         return
-    candidates = cloud_candidates(model)
+    # «только выбранная модель» (переключатель в чате) или FALLBACK_MAX_MODELS — сколько запасных можно пробовать
+    limit = 0 if options.get("strict_model") else config.FALLBACK_MAX_MODELS
+    candidates = cloud_candidates(model)[:1 + limit]
     started = time.monotonic()
     gemini_contents: Optional[list[Any]] = None
     for idx, current in enumerate(candidates):
@@ -592,6 +594,8 @@ async def _cloud_stream(model: str, system: str, history: list[dict[str, Any]],
                 yield ("token", value)
             elif kind == "done":
                 value["total_duration"] = int((time.monotonic() - started) * 1e9)
+                value["requested_model"] = model
+                value["fallback"] = current != model
                 yield ("done", value)
                 return
             elif kind == "status":
@@ -602,6 +606,8 @@ async def _cloud_stream(model: str, system: str, history: list[dict[str, Any]],
         if reason in SKIP_FOR:
             _mark_exhausted(current, SWITCH_REASON[reason], SKIP_FOR[reason])
         nxt = candidates[idx + 1] if idx + 1 < len(candidates) else None
+        if reason == "timeout" and not config.ALLOW_FALLBACK_ON_TIMEOUT:
+            nxt = None  # медленная модель — не перебираем остальные молча, отдаём ошибку с «Повторить»
         if reason and not got_text and nxt and not _is_exhausted(nxt):
             yield ("switch", {"from": current, "to": nxt, "reason": SWITCH_REASON.get(reason, reason)})
             continue

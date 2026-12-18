@@ -10,6 +10,7 @@ const LS = {
   model: 'dark.model',
   preset: 'dark.preset',
   useMemory: 'dark.useMemory',
+  strictModel: 'dark.strictModel',
   autoSpeak: 'dark.autoSpeak',
   lastSession: 'dark.lastSession',
   accessCode: 'dark.accessCode',
@@ -45,6 +46,7 @@ const el = {
   modelSelect: $('#modelSelect'),
   presetSelect: $('#presetSelect'),
   useMemory: $('#useMemory'),
+  strictModel: $('#strictModel'),
   chatTitle: $('#chatTitle'),
   memoryCount: $('#memoryCount'),
   ollamaDot: $('#ollamaDot'),
@@ -1459,6 +1461,26 @@ async function runStream(url, body, opts) {
   let stalled = false;
   const content = $('.msg-content', botNode);
 
+  // строка под ответом: по умолчанию только «модель · время» (+ «↪ запасная», если был фолбэк);
+  // память, сводка, токены и причины переключений — во всплывающей подсказке
+  const info = { requested: body.model, model: null, switches: [], memory: 0, summary: null,
+                 sec: null, tokens: null, tps: null };
+  const renderInfo = (final = false) => {
+    const st = $('.msg-stats', botNode);
+    const parts = [];
+    const model = info.model || (final ? info.requested : null);
+    if (model) parts.push(info.switches.length ? `↪ ${model}` : model);
+    if (final && info.sec) parts.push(`${info.sec.toFixed(1)} с`);
+    st.textContent = parts.join(' · ');
+    st.classList.toggle('fallback', info.switches.length > 0);
+    const tip = [];
+    if (info.switches.length) tip.push(`Запасная модель (выбрана ${info.requested}):`, ...info.switches);
+    if (info.memory) tip.push(`Записей памяти в контексте: ${info.memory}`);
+    if (info.summary) tip.push(`Начало чата сжато в сводку, в окне целиком: ${info.summary}`);
+    if (info.tokens) tip.push(`Токенов ответа: ${info.tokens}${info.tps ? ` (${info.tps.toFixed(1)} ток/с)` : ''}`);
+    st.title = tip.join('\n');
+  };
+
   const render = () => {
     renderQueued = false;
     const stick = isNearBottom();
@@ -1487,9 +1509,7 @@ async function runStream(url, body, opts) {
         userNode.dataset.id = ev.user_message_id;
         $('.delete', userNode).classList.remove('hidden');
         setTitle(ev.title);
-        if (ev.memory_used) {
-          $('.msg-stats', botNode).textContent = `память: ${ev.memory_used}`;
-        }
+        info.requested = ev.model;
         if (isNew) loadSessions();
         break;
       }
@@ -1502,19 +1522,16 @@ async function runStream(url, body, opts) {
         toast(ev.message, 'error');
         break;
       case 'model_switch': {
-        toast(`${ev.from}: ${ev.reason}. Отвечает ${ev.to}`);
-        const st = $('.msg-stats', botNode);
-        st.textContent = `${st.textContent ? st.textContent + ' · ' : ''}→ ${ev.to}`;
+        info.switches.push(`${ev.from} → ${ev.to}: ${ev.reason}`);
+        info.model = ev.to;
+        renderInfo();
         break;
       }
       case 'context': {
         el.composerHint.textContent = 'DARK думает…';
-        const st = $('.msg-stats', botNode);
-        if (ev.memory_used && !st.textContent) st.textContent = `память: ${ev.memory_used}`;
-        if (ev.summary_used) {
-          st.textContent = `${st.textContent ? st.textContent + ' · ' : ''}начало чата: сводка`;
-          st.title = `Ранние сообщения сжаты в сводку, в окне целиком: ${ev.in_window}`;
-        }
+        info.memory = ev.memory_used || 0;
+        info.summary = ev.summary_used ? ev.in_window : null;
+        renderInfo();
         break;
       }
       case 'token':
@@ -1569,15 +1586,11 @@ async function runStream(url, body, opts) {
           $('.delete', botNode).classList.remove('hidden');
         }
         const s = ev.stats || {};
-        const prevStats = $('.msg-stats', botNode).textContent;
-        if (s.provider && s.provider !== 'ollama' && s.total_duration) {
-          const sec = (s.total_duration / 1e9).toFixed(1);
-          const who = modelMeta(s.model)?.provider_label || { gemini: 'Gemini', deepseek: 'DeepSeek', openrouter: 'OpenRouter', openai: 'OpenAI' }[s.provider] || s.provider;
-          $('.msg-stats', botNode).textContent = `${prevStats ? prevStats + ' · ' : ''}${who} · ${s.eval_count ? s.eval_count + ' ток · ' : ''}${sec} с`;
-        } else if (s.eval_count && s.eval_duration) {
-          const tps = (s.eval_count / (s.eval_duration / 1e9)).toFixed(1);
-          $('.msg-stats', botNode).textContent = `${prevStats ? prevStats + ' · ' : ''}${s.eval_count} ток · ${tps} ток/с`;
-        }
+        if (s.model) info.model = s.model;
+        if (s.total_duration) info.sec = s.total_duration / 1e9;
+        info.tokens = s.eval_count || null;
+        if (s.eval_count && s.eval_duration) info.tps = s.eval_count / (s.eval_duration / 1e9);
+        renderInfo(true);
         if (el.autoSpeak.checked && text && botNode.isConnected) speakNode(botNode, { auto: true });
         break;
       }
@@ -1665,6 +1678,7 @@ async function sendMessage() {
     model: el.modelSelect.value || null,
     preset_id: Number(el.presetSelect.value) || null,
     use_memory: el.useMemory.checked,
+    strict_model: el.strictModel.checked,
   }, { userText: text, kind: 'chat', restoreToInput: true, attachments: files });
 }
 
@@ -2175,6 +2189,7 @@ $('#anSubmit').addEventListener('click', async () => {
     model: el.modelSelect.value || null,
     preset_id: Number(el.presetSelect.value) || null,
     use_memory: el.useMemory.checked,
+    strict_model: el.strictModel.checked,
     new_session: newSession,
   }, { userText: preview, kind: 'analysis' });
 });
@@ -2816,6 +2831,7 @@ el.modelSelect.addEventListener('change', () => {
 });
 el.presetSelect.addEventListener('change', syncSessionSettings);
 el.useMemory.addEventListener('change', () => localStorage.setItem(LS.useMemory, el.useMemory.checked ? '1' : '0'));
+el.strictModel.addEventListener('change', () => localStorage.setItem(LS.strictModel, el.strictModel.checked ? '1' : '0'));
 el.autoSpeak.addEventListener('change', () => {
   if (el.autoSpeak.checked && !TTS.available) {
     el.autoSpeak.checked = false;
@@ -2847,6 +2863,7 @@ document.addEventListener('keydown', e => {
 
 (async function init() {
   el.useMemory.checked = localStorage.getItem(LS.useMemory) !== '0';
+  el.strictModel.checked = localStorage.getItem(LS.strictModel) === '1';
   el.autoSpeak.checked = localStorage.getItem(LS.autoSpeak) === '1'; // по умолчанию выключено
   renderWelcome();
   await requireAccess(); // если на сервере задан ACCESS_CODE — сначала код

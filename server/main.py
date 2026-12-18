@@ -221,6 +221,8 @@ class ChatRequest(BaseModel):
     use_memory: bool = True
     temperature: Optional[float] = Field(None, ge=0.0, le=2.0)
     top_p: Optional[float] = Field(None, ge=0.0, le=1.0)
+    # «только выбранная модель»: без перехода на запасные (ошибка — сразу, с кнопкой «Повторить»)
+    strict_model: bool = False
 
 
 class AnalyzeRequest(BaseModel):
@@ -232,6 +234,7 @@ class AnalyzeRequest(BaseModel):
     preset_id: Optional[int] = None
     use_memory: bool = True
     new_session: bool = False
+    strict_model: bool = False
 
 
 def _check_category(category: Optional[str]) -> None:
@@ -1457,7 +1460,8 @@ def _stream_reply(session: dict[str, Any], preset: dict[str, Any], model: str, u
                   kind: str, use_memory: bool, extra_system: Optional[str] = None,
                   temperature: Optional[float] = None, top_p: Optional[float] = None,
                   title_hint: Optional[str] = None, classify_text: Optional[str] = None,
-                  attachments: Optional[list[dict[str, Any]]] = None) -> StreamingResponse:
+                  attachments: Optional[list[dict[str, Any]]] = None,
+                  strict_model: bool = False) -> StreamingResponse:
     """Сохраняет вопрос и стримит ответ. Всё долгое (классификация переписки, сжатие начала чата,
     ожидание Ollama) идёт внутри стрима: клиент сразу получает события и не висит молча.
     Любая ошибка превращается в SSE-событие error, после которого стрим закрывается."""
@@ -1517,6 +1521,7 @@ def _stream_reply(session: dict[str, Any], preset: dict[str, Any], model: str, u
         markers = activity.MarkerFilter()  # [INCIDENT: …] вырезается из потока, собеседник его не видит
         # длительность этапов, секунды — в журнал после ответа
         t_begin = time.monotonic()
+        switches: list[str] = []
         stage: dict[str, Optional[float]] = {"context": None, "memory": None, "first_token": None,
                                              "model": None, "save": None}
         try:
@@ -1581,7 +1586,8 @@ def _stream_reply(session: dict[str, Any], preset: dict[str, Any], model: str, u
 
                 # 3) ответ модели: читаем поток в отдельной задаче, чтобы видеть «тишину»
                 queue: asyncio.Queue = asyncio.Queue()
-                pump_task = asyncio.create_task(pump(plan["system"], history, opts or {}, queue))
+                pump_task = asyncio.create_task(pump(plan["system"], history,
+                                                     {**(opts or {}), "strict_model": strict_model}, queue))
                 loop = asyncio.get_running_loop()
                 started = loop.time()
                 t_model = time.monotonic()
@@ -1615,6 +1621,7 @@ def _stream_reply(session: dict[str, Any], preset: dict[str, Any], model: str, u
                     elif kind_ == "switch":
                         # облако: лимит/перегрузка/нет средств — сервер сам перешёл на следующую модель
                         used_model = value["to"]
+                        switches.append(f"{value['from']}→{value['to']} ({value['reason']})")
                         yield _sse({"type": "status", "message":
                                     f"{value['from']}: {value['reason']} — переключаюсь на {value['to']}…"})
                         yield _sse({"type": "model_switch", **value})
@@ -1646,7 +1653,8 @@ def _stream_reply(session: dict[str, Any], preset: dict[str, Any], model: str, u
                 assistant_id = db.add_message(session_id, "assistant", text, kind=kind, model=used_model)
                 activity.record(speaker, session_id, user_content, text, markers.reasons, kind)
             stage["save"] = time.monotonic() - t_save
-            log.info("Этапы ответа (%s): %s; всего %.2f с; символов %d%s", used_model,
+            log.info("Ответ: модель %s%s; %s; всего %.2f с; символов %d%s", used_model,
+                     f" (фолбэк: {', '.join(switches)})" if switches else "",
                      _stage_line(stage), time.monotonic() - t_begin, len(text), "; ОШИБКА" if error else "")
             if error and not text:
                 # ответа нет — убираем сообщение пользователя, чтобы его можно было отправить повторно
@@ -1692,7 +1700,7 @@ async def chat_stream(body: ChatRequest) -> StreamingResponse:
     return _stream_reply(session, preset, model, message, kind="chat", use_memory=body.use_memory,
                          temperature=body.temperature, top_p=body.top_p, title_hint=hint,
                          classify_text=probe.strip() if looks_like_conversation(probe) else None,
-                         attachments=files)
+                         attachments=files, strict_model=body.strict_model)
 
 
 @app.post("/api/analyze/stream")
@@ -1705,7 +1713,7 @@ async def analyze_stream(body: AnalyzeRequest) -> StreamingResponse:
     if body.goal.strip() or body.context.strip():
         to_classify += f"\n\n(Цель человека: {body.goal.strip() or 'не указана'}. Контекст: {body.context.strip() or 'нет'})"
     return _stream_reply(session, preset, model, content, kind="analysis", use_memory=body.use_memory,
-                         title_hint=hint, classify_text=to_classify)
+                         title_hint=hint, classify_text=to_classify, strict_model=body.strict_model)
 
 
 # ───────────────────────── экспорт и импорт чатов (JSON) ─────────────────────────

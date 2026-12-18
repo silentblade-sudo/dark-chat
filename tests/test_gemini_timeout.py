@@ -60,13 +60,15 @@ def run(gen):
 class GeminiTimeouts(unittest.TestCase):
     def setUp(self):
         self.saved = (config.GEMINI_RETRIES, config.GEMINI_RETRY_BACKOFF, llm._client, llm._gemini_client,
-                      config.GEMINI_API_KEY, llm.cloud_candidates)
+                      config.GEMINI_API_KEY, llm.cloud_candidates, config.ALLOW_FALLBACK_ON_TIMEOUT,
+                      config.FALLBACK_MAX_MODELS)
         config.GEMINI_RETRIES, config.GEMINI_RETRY_BACKOFF = 2, 0.0
         config.GEMINI_API_KEY = config.GEMINI_API_KEY or "test-key"
 
     def tearDown(self):
         (config.GEMINI_RETRIES, config.GEMINI_RETRY_BACKOFF, llm._client, llm._gemini_client,
-         config.GEMINI_API_KEY, llm.cloud_candidates) = self.saved
+         config.GEMINI_API_KEY, llm.cloud_candidates, config.ALLOW_FALLBACK_ON_TIMEOUT,
+         config.FALLBACK_MAX_MODELS) = self.saved
 
     def use(self, *script):
         fake = FakeClient(script)
@@ -135,7 +137,8 @@ class GeminiTimeouts(unittest.TestCase):
         llm.cloud_candidates = lambda m: [MODEL]
         events = run(llm._cloud_stream(MODEL, "sys", [{"role": "user", "content": "q"}], 0.7, 0.9, {}))
         self.assertEqual([k for k, _ in events], ["status", "status", "error"])
-        # с запасной моделью — честный переход на неё
+        # с запасной моделью — честный переход на неё, если ALLOW_FALLBACK_ON_TIMEOUT включён
+        config.ALLOW_FALLBACK_ON_TIMEOUT = True
         self.use(TimeoutError(), TimeoutError(), TimeoutError(), FakeStream(["ok"]))
         llm.cloud_candidates = lambda m: [MODEL, "gemini-3.1-flash-lite"]
         events = run(llm._cloud_stream(MODEL, "sys", [{"role": "user", "content": "q"}], 0.7, 0.9, {}))
@@ -143,6 +146,48 @@ class GeminiTimeouts(unittest.TestCase):
         self.assertEqual(switch["to"], "gemini-3.1-flash-lite")
         self.assertIn("таймаут", switch["reason"])
         self.assertEqual(events[-1][0], "done")
+        self.assertEqual(events[-1][1]["requested_model"], MODEL)
+        self.assertTrue(events[-1][1]["fallback"])
+
+    def stream(self, **options):
+        return run(llm._cloud_stream(MODEL, "sys", [{"role": "user", "content": "q"}], 0.7, 0.9, options))
+
+    def test_timeout_does_not_fall_back_by_default(self):
+        config.ALLOW_FALLBACK_ON_TIMEOUT = False
+        fake = self.use(TimeoutError(), TimeoutError(), TimeoutError(), FakeStream(["запасная"]))
+        llm.cloud_candidates = lambda m: [MODEL, "gemini-3.1-flash-lite", "gemini-x"]
+        events = self.stream()
+        self.assertFalse(any(k == "switch" for k, _ in events))
+        self.assertEqual(events[-1][0], "error")
+        self.assertEqual(fake.calls, 3)  # только повторы выбранной модели
+
+    def test_strict_model_never_switches(self):
+        if llm.genai_errors is None:
+            self.skipTest("google-genai не установлен")
+        busy = llm.genai_errors.ServerError(503, {"error": {"code": 503, "message": "overloaded", "status": "UNAVAILABLE"}})
+        llm.cloud_candidates = lambda m: [MODEL, "gemini-3.1-flash-lite"]
+        fake = self.use(busy, FakeStream(["запасная"]))
+        events = self.stream(strict_model=True)
+        self.assertEqual([k for k, _ in events], ["error"])
+        self.assertEqual(fake.calls, 1)
+        # без флага перегрузка переключает на запасную
+        fake = self.use(busy, FakeStream(["запасная"]))
+        events = self.stream()
+        self.assertEqual(events[-1][0], "done")
+        self.assertTrue(events[-1][1]["fallback"])
+        self.assertEqual(events[-1][1]["model"], "gemini-3.1-flash-lite")
+
+    def test_fallback_limited_by_max_models(self):
+        if llm.genai_errors is None:
+            self.skipTest("google-genai не установлен")
+        busy = lambda: llm.genai_errors.ServerError(503, {"error": {"code": 503, "message": "o", "status": "UNAVAILABLE"}})
+        config.FALLBACK_MAX_MODELS = 1
+        llm.cloud_candidates = lambda m: [MODEL, "gemini-a", "gemini-b", "gemini-c"]
+        fake = self.use(busy(), busy(), busy(), busy())
+        events = self.stream()
+        self.assertEqual(sum(1 for k, _ in events if k == "switch"), 1)
+        self.assertEqual(fake.calls, 2)
+        self.assertEqual(events[-1][0], "error")
 
 
 class SplitTimeouts(unittest.TestCase):
@@ -201,6 +246,23 @@ class MemoryInPrompt(unittest.TestCase):
         self.assertLessEqual(M._memory_budget(MODEL), int(config.MEMORY_PROMPT_MAX_CHARS / 2.3))
 
 
+class Prompts(unittest.TestCase):
+    def test_no_moralizing_rules(self):
+        from server import prompts
+        for text in (prompts.CORE_RULES, prompts.GEMINI_RULES, prompts.DARK_STRATEGIST):
+            self.assertIn("дисклеймер", text)
+        self.assertIn("морал", prompts.CONFLICT_INSTRUCTIONS)
+        self.assertNotIn("настаивай на верном шаге.", prompts.OWNER_INTERLOCUTOR)
+
+    def test_builtin_preset_auto_updates(self):
+        import hashlib
+        from server import prompts
+        cur = hashlib.sha256(prompts.DARK_STRATEGIST.encode()).hexdigest()
+        self.assertNotIn(cur, prompts.PREVIOUS_PROMPT_HASHES["dark-strategist"])
+        self.assertIn("bd59ef82d05afb459e5efba14012215198693b688d8dee27174e130e6c18f6a8",
+                      prompts.PREVIOUS_PROMPT_HASHES["dark-strategist"])
+
+
 class ChatTimeoutSse(Base):
     """Таймаут доходит до интерфейса: понятная причина, вопрос снят (кнопка «Повторить» его отправит)."""
 
@@ -229,6 +291,26 @@ class ChatTimeoutSse(Base):
         self.assertIn("не прислала данных", err["message"])
         self.assertNotIn("непредвиденная", err["message"])
         self.assertTrue(err["user_message_removed"])
+
+    def test_strict_model_flag_reaches_model_call(self):
+        seen = {}
+
+        async def capture(model, system, history, **kw):
+            seen.update(kw.get("options") or {})
+            seen["system"] = system
+            yield ("token", "ок")
+            yield ("done", {"model": model, "requested_model": model, "fallback": False})
+
+        saved = M.llm.stream_chat
+        M.llm.stream_chat = capture
+        try:
+            r = self.c.post("/api/chat/stream", json={"message": "вопрос", "model": MODEL, "strict_model": True},
+                            headers=self.owner)
+        finally:
+            M.llm.stream_chat = saved
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(seen.get("strict_model"))
+        self.assertIn("дисклеймер", seen["system"])
 
 
 if __name__ == "__main__":
