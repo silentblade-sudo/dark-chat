@@ -792,3 +792,4 @@ main.main { position: relative; }
   .memory-list-col, .memory-form { min-height: auto; }
   .memory-list { max-height: 55vh; }
 }
+.msg-error .msg-retry { display: inline-flex; margin: 8px 0 0; flex: none; }

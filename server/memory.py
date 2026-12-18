@@ -60,24 +60,26 @@ def _stems(text: str) -> set[str]:
 
 def select_memory(query_texts: Iterable[str], limit: int | None = None,
                   tier: str = "owner") -> list[dict[str, Any]]:
-    """Активные записи, видимые этому уровню доступа (visible), закреплённые — первыми, остальные — по
-    релевантности. limit — сколько записей отбирать (у больших облачных моделей — весь доступный архив)."""
+    """Активные записи, видимые этому уровню доступа (visible): закреплённые — первыми, остальные — по
+    убыванию полезности для текущего запроса (совпадение слов, приоритет, категория, свежесть).
+    Порядок важен: дальше бюджет символов/токенов заполняется сверху вниз. limit — сколько записей отбирать."""
+    return rank_memory(visible(db.list_memory(active_only=True), tier), query_texts, limit)
+
+
+def rank_memory(items: list[dict[str, Any]], query_texts: Iterable[str],
+                limit: int | None = None) -> list[dict[str, Any]]:
     limit = limit or config.MEMORY_LIMIT
-    items = visible(db.list_memory(active_only=True), tier)
     if not items:
         return []
-
-    pinned = [i for i in items if i["pinned"]]
+    pinned = sorted((i for i in items if i["pinned"]), key=lambda i: -i["priority"])
     others = [i for i in items if not i["pinned"]]
-
     free_slots = max(0, limit - len(pinned))
-    if len(others) <= free_slots:
-        return pinned + others
 
     query = _stems(" ".join(query_texts))
     scored = []
     for item in others:
-        overlap = len(query & _stems(item["content"])) if query else 0
+        text = " ".join(filter(None, [item["content"], item.get("link_title"), item.get("link_note")]))
+        overlap = len(query & _stems(text)) if query else 0
         # цели, принципы и правила важнее для стратегии
         cat_bonus = 1.0 if item["category"] in {"goal", "principle", "rule"} else 0.0
         score = overlap * 3.0 + item["priority"] * 0.5 + cat_bonus

@@ -1,0 +1,235 @@
+"""Автотесты: таймауты и повторы Gemini, понятные сообщения об ошибках, отбор долгой памяти в промпт.
+
+Запуск (из корня проекта):  python -m unittest discover -s tests -v
+Сеть не нужна: клиент Gemini подменён, база — временная (общая настройка — в test_access).
+"""
+import asyncio
+import json
+import unittest
+
+import httpx
+
+from test_access import Base, M  # noqa: F401 — окружение и временная база настраиваются там
+
+from server import auth, config, llm, memory
+
+MODEL = "gemini-3.6-flash"
+
+
+class FakeStream:
+    """Ответ SDK: асинхронный поток кусков с текстом."""
+
+    def __init__(self, texts, fail_after=None):
+        self.texts, self.fail_after = list(texts), fail_after
+
+    def __aiter__(self):
+        return self._gen()
+
+    async def _gen(self):
+        for i, t in enumerate(self.texts):
+            if self.fail_after is not None and i == self.fail_after:
+                raise httpx.ReadTimeout("read timeout")
+            part = type("P", (), {"text": t, "thought": False})()
+            cand = type("C", (), {"finish_reason": "STOP", "content": type("X", (), {"parts": [part]})()})()
+            yield type("Chunk", (), {"candidates": [cand], "usage_metadata": None, "prompt_feedback": None})()
+
+
+class FakeClient:
+    """Подмена genai.Client: script — что делать на каждом вызове (исключение или FakeStream)."""
+
+    def __init__(self, script):
+        self.script, self.calls = list(script), 0
+        self.aio = type("Aio", (), {})()
+        self.aio.models = self
+
+    async def generate_content_stream(self, **kw):
+        self.calls += 1
+        step = self.script.pop(0) if self.script else self.script_last
+        self.script_last = step
+        if isinstance(step, BaseException):
+            raise step
+        return step
+
+
+def run(gen):
+    async def collect():
+        return [e async for e in gen]
+    return asyncio.run(collect())
+
+
+class GeminiTimeouts(unittest.TestCase):
+    def setUp(self):
+        self.saved = (config.GEMINI_RETRIES, config.GEMINI_RETRY_BACKOFF, llm._client, llm._gemini_client,
+                      config.GEMINI_API_KEY, llm.cloud_candidates)
+        config.GEMINI_RETRIES, config.GEMINI_RETRY_BACKOFF = 2, 0.0
+        config.GEMINI_API_KEY = config.GEMINI_API_KEY or "test-key"
+
+    def tearDown(self):
+        (config.GEMINI_RETRIES, config.GEMINI_RETRY_BACKOFF, llm._client, llm._gemini_client,
+         config.GEMINI_API_KEY, llm.cloud_candidates) = self.saved
+
+    def use(self, *script):
+        fake = FakeClient(script)
+        llm._gemini_client = lambda: fake
+        return fake
+
+    def attempt(self):
+        return run(llm._gemini_attempt(MODEL, "sys", [], 0.7, 0.9, {}))
+
+    def test_timeout_error_message_is_clear(self):
+        for e in (TimeoutError(), asyncio.TimeoutError(), httpx.ReadTimeout("x")):
+            text = llm.gemini_error_text(e, MODEL)
+            self.assertNotIn("непредвиденная", text)
+            self.assertIn("не прислала данных", text)
+            self.assertIn("Повторить", text)
+        self.assertIn("подключиться", llm.gemini_error_text(httpx.ConnectTimeout("x"), MODEL))
+
+    def test_retry_after_timeout_then_success(self):
+        fake = self.use(TimeoutError(), FakeStream(["При", "вет"]))
+        events = self.attempt()
+        kinds = [k for k, _ in events]
+        self.assertEqual(fake.calls, 2)
+        self.assertEqual(kinds[0], "status")
+        self.assertIn("повтор 1/2", events[0][1])
+        self.assertEqual("".join(v for k, v in events if k == "token"), "Привет")
+        self.assertEqual(kinds[-1], "done")
+
+    def test_retries_on_504_from_google(self):
+        if llm.genai_errors is None:
+            self.skipTest("google-genai не установлен")
+        err = llm.genai_errors.ServerError(504, {"error": {"code": 504, "message": "Deadline", "status": "DEADLINE_EXCEEDED"}})
+        fake = self.use(err, FakeStream(["ok"]))
+        self.assertEqual(self.attempt()[-1][0], "done")
+        self.assertEqual(fake.calls, 2)
+
+    def test_all_attempts_time_out(self):
+        fake = self.use(TimeoutError(), TimeoutError(), TimeoutError(), FakeStream(["never"]))
+        events = self.attempt()
+        self.assertEqual(fake.calls, 3)  # 1 + GEMINI_RETRIES
+        self.assertEqual([k for k, _ in events], ["status", "status", "fail"])
+        fail = events[-1][1]
+        self.assertEqual(fail["kind"], "timeout")
+        self.assertIn("Попыток: 3", fail["text"])
+        self.assertNotIn("непредвиденная", fail["text"])
+
+    def test_no_retry_for_bad_key(self):
+        if llm.genai_errors is None:
+            self.skipTest("google-genai не установлен")
+        err = llm.genai_errors.ClientError(401, {"error": {"code": 401, "message": "API key not valid",
+                                                          "status": "UNAUTHENTICATED"}})
+        fake = self.use(err, FakeStream(["ok"]))
+        events = self.attempt()
+        self.assertEqual(fake.calls, 1)
+        self.assertEqual(events[-1][0], "fail")
+        self.assertIn("ключ", events[-1][1]["text"])
+
+    def test_no_retry_after_text_started(self):
+        fake = self.use(FakeStream(["Начало ", "конец"], fail_after=1), FakeStream(["дубль"]))
+        events = self.attempt()
+        self.assertEqual(fake.calls, 1)  # повтор задублировал бы уже показанный текст
+        self.assertEqual(events[0], ("token", "Начало "))
+        self.assertIn("оборвался", events[-1][1]["text"])
+
+    def test_cloud_stream_reports_error_and_switches_model(self):
+        self.use(TimeoutError(), TimeoutError(), TimeoutError())
+        llm.cloud_candidates = lambda m: [MODEL]
+        events = run(llm._cloud_stream(MODEL, "sys", [{"role": "user", "content": "q"}], 0.7, 0.9, {}))
+        self.assertEqual([k for k, _ in events], ["status", "status", "error"])
+        # с запасной моделью — честный переход на неё
+        self.use(TimeoutError(), TimeoutError(), TimeoutError(), FakeStream(["ok"]))
+        llm.cloud_candidates = lambda m: [MODEL, "gemini-3.1-flash-lite"]
+        events = run(llm._cloud_stream(MODEL, "sys", [{"role": "user", "content": "q"}], 0.7, 0.9, {}))
+        switch = next(v for k, v in events if k == "switch")
+        self.assertEqual(switch["to"], "gemini-3.1-flash-lite")
+        self.assertIn("таймаут", switch["reason"])
+        self.assertEqual(events[-1][0], "done")
+
+
+class SplitTimeouts(unittest.TestCase):
+    def test_transport_sets_connect_and_read_separately(self):
+        seen = {}
+
+        def handler(request):
+            seen.update(request.extensions["timeout"])
+            return httpx.Response(200, text="ok")
+
+        async def go(read):
+            llm._READ_TIMEOUT.set(read)
+            async with httpx.AsyncClient(transport=llm._SplitTimeouts(httpx.MockTransport(handler))) as c:
+                await c.get("https://example.test/", timeout=900)  # таймаут SDK «на всё» не используется
+
+        asyncio.run(go(config.GEMINI_TIMEOUT_DEEP))
+        self.assertEqual(seen["connect"], config.GEMINI_CONNECT_TIMEOUT)
+        self.assertEqual(seen["read"], config.GEMINI_TIMEOUT_DEEP)
+        self.assertLess(seen["connect"], seen["read"])
+
+    def test_sdk_uses_httpx_not_whole_stream_aiohttp_timeout(self):
+        if llm.genai is None:
+            self.skipTest("google-genai не установлен")
+        saved_client, saved_key = llm._client, config.GEMINI_API_KEY
+        try:
+            llm._client, config.GEMINI_API_KEY = None, "test-key"
+            client = llm._gemini_client()
+            self.assertFalse(client._api_client._use_aiohttp())
+        finally:
+            llm._client, config.GEMINI_API_KEY = saved_client, saved_key
+
+    def test_read_timeout_depends_on_model_tier(self):
+        self.assertEqual(llm.first_token_timeout(config.GEMINI_MODELS[0]), config.GEMINI_TIMEOUT)
+        if config.GEMINI_DEEP_MODELS:
+            self.assertEqual(llm.first_token_timeout(config.GEMINI_DEEP_MODELS[0]), config.GEMINI_TIMEOUT_DEEP)
+
+
+class MemoryInPrompt(unittest.TestCase):
+    def item(self, i, content, priority=5, pinned=False, category="fact"):
+        return {"id": i, "content": content, "priority": priority, "pinned": pinned, "category": category,
+                "updated_at": f"2026-12-01 00:00:{i:02d}"}
+
+    def test_relevant_and_important_first_with_limit(self):
+        items = [self.item(i, f"обычная запись номер {i}", priority=3) for i in range(1, 60)]
+        items.append(self.item(70, "Бюджет на ремонт квартиры: 300 тысяч", priority=2))
+        items.append(self.item(71, "Закреплённое правило", priority=1, pinned=True))
+        items.append(self.item(72, "Важная цель года", priority=10, category="goal"))
+        got = memory.rank_memory(items, ["сколько денег в бюджете на ремонт?"], limit=10)
+        self.assertEqual(len(got), 10)
+        self.assertEqual(got[0]["id"], 71)   # закреплённые — первыми
+        self.assertEqual(got[1]["id"], 70)   # затем самое релевантное вопросу
+        self.assertEqual(got[2]["id"], 72)   # затем важное
+
+    def test_cloud_prompt_memory_is_capped(self):
+        self.assertLessEqual(M._memory_limit(MODEL), config.MEMORY_PROMPT_LIMIT)
+        self.assertLessEqual(M._memory_budget(MODEL), int(config.MEMORY_PROMPT_MAX_CHARS / 2.3))
+
+
+class ChatTimeoutSse(Base):
+    """Таймаут доходит до интерфейса: понятная причина, вопрос снят (кнопка «Повторить» его отправит)."""
+
+    @classmethod
+    def setUpClass(cls):
+        auth.LIMITER.reset()  # предыдущие тесты проверяли блокировку перебора с того же адреса
+        super().setUpClass()
+
+    def test_timeout_event_and_status(self):
+        async def timed_out(model, system, history, **kw):
+            yield ("status", "Gemini «x»: не ответила вовремя — повтор 1/2…")
+            yield ("error", llm.gemini_error_text(TimeoutError(), model))
+
+        saved = M.llm.stream_chat
+        M.llm.stream_chat = timed_out
+        try:
+            r = self.c.post("/api/chat/stream", json={"message": "долгий вопрос", "model": MODEL}, headers=self.owner)
+        finally:
+            M.llm.stream_chat = saved
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("no-transform", r.headers["cache-control"])
+        self.assertEqual(r.headers["x-accel-buffering"], "no")
+        events = [json.loads(line[5:]) for line in r.text.splitlines() if line.startswith("data:")]
+        self.assertTrue(any(e["type"] == "status" and "повтор 1/2" in e["message"] for e in events))
+        err = next(e for e in events if e["type"] == "error")
+        self.assertIn("не прислала данных", err["message"])
+        self.assertNotIn("непредвиденная", err["message"])
+        self.assertTrue(err["user_message_removed"])
+
+
+if __name__ == "__main__":
+    unittest.main()

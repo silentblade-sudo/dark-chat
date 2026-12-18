@@ -69,6 +69,11 @@ MEMORY_IMPORT_MAX_CHARS: int = _int("MEMORY_IMPORT_MAX_CHARS", 20_000_000)
 MEMORY_BUDGET_SHARE: float = _float("MEMORY_BUDGET_SHARE", 0.25)
 MEMORY_BUDGET_SHARE_SMALL: float = _float("MEMORY_BUDGET_SHARE_SMALL", 0.15)  # окно < 32k (локальная qwen)
 MEMORY_BUDGET_TOKENS: int = _int("MEMORY_BUDGET_TOKENS", 0)
+# Облачным моделям раньше уходил весь архив (до 25% окна в 1М токенов) — это и есть лишние секунды на каждый
+# ответ. Теперь в промпт идут закреплённые + самые нужные к текущему вопросу (релевантность, приоритет),
+# не больше MEMORY_PROMPT_LIMIT записей и MEMORY_PROMPT_MAX_CHARS символов всего. 0 — без этого предела.
+MEMORY_PROMPT_LIMIT: int = _int("MEMORY_PROMPT_LIMIT", 40)
+MEMORY_PROMPT_MAX_CHARS: int = _int("MEMORY_PROMPT_MAX_CHARS", 40_000)
 
 # ── Google Gemini (облачный провайдер рядом с Ollama) ──
 GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "").strip()
@@ -98,6 +103,16 @@ GEMINI_MAX_OUTPUT_DEEP: int = _int("GEMINI_MAX_OUTPUT_DEEP", 32768)
 GEMINI_TIMEOUT: float = _float("GEMINI_TIMEOUT", 120.0)
 # Сильные модели на глубоких размышлениях и под нагрузкой Google думают дольше
 GEMINI_TIMEOUT_DEEP: float = _float("GEMINI_TIMEOUT_DEEP", 300.0)
+# GEMINI_TIMEOUT / GEMINI_TIMEOUT_DEEP — таймаут ЧТЕНИЯ: сколько ждать следующую порцию данных (первый токен
+# после размышлений или очередной кусок стрима). Длинный ответ, который идёт кусками, он не обрывает.
+# Подключение к Google — отдельно и коротко:
+GEMINI_CONNECT_TIMEOUT: float = _float("GEMINI_CONNECT_TIMEOUT", 20.0)
+# Предохранитель на весь запрос целиком (секунды): длиннее этого Google ответ не готовит
+GEMINI_TOTAL_TIMEOUT: float = _float("GEMINI_TOTAL_TIMEOUT", 1200.0)
+# Повторы на транзитных сбоях (таймаут, обрыв, 408/500/502/504) до первого токена: сколько раз и базовая
+# пауза (растёт вдвое: 1.5 → 3 → 6 с, с небольшим разбросом)
+GEMINI_RETRIES: int = _int("GEMINI_RETRIES", 2)
+GEMINI_RETRY_BACKOFF: float = _float("GEMINI_RETRY_BACKOFF", 1.5)
 # Глубина «размышлений» Gemini перед ответом: MINIMAL / LOW / MEDIUM / HIGH.
 # По умолчанию модель думает долго (~40 с даже на «привет») — для чата хватает LOW (~1–2 с)
 GEMINI_THINKING: str = os.getenv("GEMINI_THINKING", "LOW").strip().upper()

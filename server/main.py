@@ -1080,6 +1080,8 @@ def _sse(obj: dict[str, Any]) -> str:
 
 # уведомление о подмене модели для текущего запроса (показывается в чате событием notice)
 _MODEL_NOTICE: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("dark_model_notice", default=None)
+# сколько секунд заняла загрузка и отбор долгой памяти при последней сборке промпта (для журнала этапов)
+_STAGE_MEMORY: contextvars.ContextVar[float] = contextvars.ContextVar("dark_stage_memory", default=0.0)
 
 
 def _resolve_context(session_id: Optional[str], model: Optional[str], preset_id: Optional[int],
@@ -1141,9 +1143,11 @@ def _build_system(preset: dict[str, Any], query_texts: list[str], use_memory: bo
         # имя собеседника тоже запрос: досье на него поднимется из памяти
         queries = list(query_texts) + ([user["user_name"]] if not owner and user.get("user_name") else [])
         # видимость — серверный фильтр по уровню доступа; у больших моделей — весь доступный архив
+        t0 = time.monotonic()
         items = select_memory(queries, limit=_memory_limit(model), tier=tier)
         # длинные записи не должны вытеснить историю и файлы: у блока памяти свой бюджет в окне модели
         items = _fit_memory(items, _memory_budget(model))
+        _STAGE_MEMORY.set(time.monotonic() - t0)
         mem_count = len(items)
         block = format_memory_block(items, tier)
         if block:
@@ -1178,7 +1182,9 @@ def _scrub_owner(text: str) -> str:
 def _memory_limit(model: Optional[str]) -> Optional[int]:
     """Сколько записей памяти отбирать: у больших облачных моделей — весь доступный архив
     (дальше его ограничивает только бюджет токенов), у малой локальной — MEMORY_LIMIT самых нужных."""
-    return 5000 if llm.context_window(model or llm.default_model()) >= 32000 else None
+    if llm.context_window(model or llm.default_model()) < 32000:
+        return None  # малая локальная модель — MEMORY_LIMIT самых нужных
+    return config.MEMORY_PROMPT_LIMIT if config.MEMORY_PROMPT_LIMIT > 0 else 5000
 
 
 def _memory_budget(model: Optional[str]) -> int:
@@ -1187,7 +1193,11 @@ def _memory_budget(model: Optional[str]) -> int:
         return config.MEMORY_BUDGET_TOKENS
     window = llm.context_window(model or llm.default_model())
     share = config.MEMORY_BUDGET_SHARE if window >= 32000 else config.MEMORY_BUDGET_SHARE_SMALL
-    return max(300, int(window * share))
+    budget = max(300, int(window * share))
+    if config.MEMORY_PROMPT_MAX_CHARS > 0:
+        # предел в символах: ~2.3 символа кириллицы на токен (как в _approx_tokens)
+        budget = min(budget, max(300, int(config.MEMORY_PROMPT_MAX_CHARS / 2.3)))
+    return budget
 
 
 MEMORY_MIN_PART_TOKENS = 120  # короче — запись не информативна, лучше не брать её совсем
@@ -1437,6 +1447,12 @@ async def _conversation_mode(text: str, model: str) -> tuple[str, Optional[str],
     return ANALYSIS_INSTRUCTIONS, "auto", {}
 
 
+def _stage_line(stage: dict[str, Optional[float]]) -> str:
+    names = {"context": "контекст", "memory": "память", "first_token": "первый токен",
+             "model": "модель", "save": "сохранение"}
+    return ", ".join(f"{names[k]} {v:.2f} с" for k, v in stage.items() if v is not None)
+
+
 def _stream_reply(session: dict[str, Any], preset: dict[str, Any], model: str, user_content: str,
                   kind: str, use_memory: bool, extra_system: Optional[str] = None,
                   temperature: Optional[float] = None, top_p: Optional[float] = None,
@@ -1499,6 +1515,10 @@ def _stream_reply(session: dict[str, Any], preset: dict[str, Any], model: str, u
         error: Optional[str] = None
         stats: dict[str, Any] = {}
         markers = activity.MarkerFilter()  # [INCIDENT: …] вырезается из потока, собеседник его не видит
+        # длительность этапов, секунды — в журнал после ответа
+        t_begin = time.monotonic()
+        stage: dict[str, Optional[float]] = {"context": None, "memory": None, "first_token": None,
+                                             "model": None, "save": None}
         try:
             try:
                 yield _sse({
@@ -1527,7 +1547,9 @@ def _stream_reply(session: dict[str, Any], preset: dict[str, Any], model: str, u
                             yield item
 
                 # 2) контекст: весь чат; что не влезает в окно — сжимаем в сводку
+                t_ctx = time.monotonic()
                 plan = _plan_context(session_id, preset, use_memory, extra, model)
+                stage["memory"] = _STAGE_MEMORY.get()
                 for _ in range(3):
                     if not plan["fold"]:
                         break
@@ -1547,6 +1569,7 @@ def _stream_reply(session: dict[str, Any], preset: dict[str, Any], model: str, u
                 if plan["fold"]:  # сводку собрать не вышло — хотя бы не переполняем окно
                     plan["history"] = _fit_history(plan["history"], plan["system"], model)
                 history = plan["history"]
+                stage["context"] = time.monotonic() - t_ctx
                 yield _sse({
                     "type": "context",
                     "memory_used": plan["mem_count"],
@@ -1561,6 +1584,7 @@ def _stream_reply(session: dict[str, Any], preset: dict[str, Any], model: str, u
                 pump_task = asyncio.create_task(pump(plan["system"], history, opts or {}, queue))
                 loop = asyncio.get_running_loop()
                 started = loop.time()
+                t_model = time.monotonic()
                 while True:
                     try:
                         kind_, value = await asyncio.wait_for(queue.get(), timeout=10)
@@ -1582,6 +1606,8 @@ def _stream_reply(session: dict[str, Any], preset: dict[str, Any], model: str, u
                         yield ": ping\n\n"
                         continue
                     if kind_ == "token":
+                        if stage["first_token"] is None:
+                            stage["first_token"] = time.monotonic() - t_model
                         clean = markers.feed(value)
                         if clean:
                             parts.append(clean)
@@ -1592,12 +1618,17 @@ def _stream_reply(session: dict[str, Any], preset: dict[str, Any], model: str, u
                         yield _sse({"type": "status", "message":
                                     f"{value['from']}: {value['reason']} — переключаюсь на {value['to']}…"})
                         yield _sse({"type": "model_switch", **value})
+                    elif kind_ == "status":
+                        # повтор после таймаута — ожидание первого токена начинается заново
+                        started = loop.time()
+                        yield _sse({"type": "status", "message": value})
                     elif kind_ == "done":
                         stats = value
                     elif kind_ == "error":
                         error = value
                     elif kind_ == "end":
                         break
+                stage["model"] = time.monotonic() - t_model
             except asyncio.CancelledError:
                 raise
             except Exception as e:  # noqa: BLE001 — интерфейс не должен висеть ни при какой ошибке
@@ -1610,9 +1641,13 @@ def _stream_reply(session: dict[str, Any], preset: dict[str, Any], model: str, u
                 yield _sse({"type": "token", "content": tail})
             # итог: сохраняем ответ и обязательно закрываем стрим событием error или done
             text = activity.strip_markers("".join(parts)).strip()
+            t_save = time.monotonic()
             if text:
                 assistant_id = db.add_message(session_id, "assistant", text, kind=kind, model=used_model)
                 activity.record(speaker, session_id, user_content, text, markers.reasons, kind)
+            stage["save"] = time.monotonic() - t_save
+            log.info("Этапы ответа (%s): %s; всего %.2f с; символов %d%s", used_model,
+                     _stage_line(stage), time.monotonic() - t_begin, len(text), "; ОШИБКА" if error else "")
             if error and not text:
                 # ответа нет — убираем сообщение пользователя, чтобы его можно было отправить повторно
                 db.delete_message(user_msg_id)
@@ -1635,7 +1670,8 @@ def _stream_reply(session: dict[str, Any], preset: dict[str, Any], model: str, u
     return StreamingResponse(
         generate(),
         media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "Connection": "keep-alive"},
+        # no-transform: прокси (Render/Cloudflare) не должны сжимать и копить поток до конца
+        headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no", "Connection": "keep-alive"},
     )
 
 

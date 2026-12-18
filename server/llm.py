@@ -10,10 +10,12 @@ Gemini определяется по имени («gemini…»), модели д
 """
 from __future__ import annotations
 
+import asyncio
 import base64
-
+import contextvars
 import json
 import logging
+import random
 import re
 import time
 from typing import Any, AsyncIterator, Optional
@@ -265,7 +267,7 @@ def _quota_kind(e: BaseException) -> Optional[str]:
 SWITCH_REASON = {"day": "дневной лимит исчерпан", "plan": "нет доступа на бесплатном тарифе ключа",
                  "minute": "лимит запросов в минуту", "busy": "модель перегружена у провайдера",
                  "missing": "модель недоступна этому ключу", "balance": "на счёте провайдера нет средств",
-                 "blocked": "сработал фильтр безопасности"}
+                 "blocked": "сработал фильтр безопасности", "timeout": "не ответила вовремя (таймаут)"}
 # какие причины запоминаем, чтобы не тратить запрос на заведомо недоступную модель (секунды; None — до сброса квот)
 SKIP_FOR = {"day": None, "plan": None, "missing": None, "balance": 3600.0}
 
@@ -274,6 +276,43 @@ SKIP_FOR = {"day": None, "plan": None, "missing": None, "balance": 3600.0}
 
 _client: Any = None
 
+# Таймаут чтения текущего запроса: у быстрых моделей короче, у «Стратега» (deep) длиннее.
+# Ставится в _gemini_attempt и читается транспортом — запросы идут в той же задаче asyncio.
+_READ_TIMEOUT: contextvars.ContextVar[Optional[float]] = contextvars.ContextVar("gemini_read_timeout", default=None)
+
+
+class _SplitTimeouts(httpx.AsyncBaseTransport):
+    """Раздельные таймауты для запросов SDK к Gemini.
+
+    SDK google-genai сам умеет только один таймаут. Если установлен aiohttp, этот таймаут становится
+    ClientTimeout(total=…) на ВЕСЬ стрим: длинный ответ «Стратега» обрывался голым TimeoutError
+    («Gemini: непредвиденная ошибка (TimeoutError: )»). Здесь же:
+      connect — установить соединение (GEMINI_CONNECT_TIMEOUT);
+      read    — ждать следующую порцию данных: первый токен после размышлений или очередной кусок стрима
+                (GEMINI_TIMEOUT / GEMINI_TIMEOUT_DEEP). Общей длительности ответа он не ограничивает."""
+
+    def __init__(self, inner: httpx.AsyncBaseTransport) -> None:
+        self._inner = inner
+
+    @staticmethod
+    def timeouts() -> dict[str, float]:
+        read = _READ_TIMEOUT.get() or config.GEMINI_TIMEOUT
+        return {"connect": config.GEMINI_CONNECT_TIMEOUT, "read": read,
+                "write": max(60.0, config.GEMINI_CONNECT_TIMEOUT), "pool": config.GEMINI_CONNECT_TIMEOUT}
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        request.extensions["timeout"] = self.timeouts()
+        return await self._inner.handle_async_request(request)
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
+
+
+def _gemini_http() -> httpx.AsyncClient:
+    """httpx-клиент для SDK: заодно уводит SDK с aiohttp, где таймаут — на весь ответ целиком."""
+    inner = httpx.AsyncHTTPTransport(proxy=config.GEMINI_PROXY or None, retries=0)
+    return httpx.AsyncClient(transport=_SplitTimeouts(inner))
+
 
 def _gemini_client() -> Any:
     global _client
@@ -281,17 +320,47 @@ def _gemini_client() -> Any:
         _client = genai.Client(
             api_key=config.GEMINI_API_KEY,
             http_options=genai_types.HttpOptions(
-                timeout=int(max(config.GEMINI_TIMEOUT, config.GEMINI_TIMEOUT_DEEP) * 1000),
-                # без повторов: на бесплатном ключе 429 — это обычно дневной лимит, повтор его только жжёт,
-                # а человек должен сразу увидеть причину и переключить модель
+                # верхняя граница всего запроса (сообщается и серверу Google); фактические таймауты —
+                # раздельные, их ставит _SplitTimeouts
+                timeout=int(config.GEMINI_TOTAL_TIMEOUT * 1000),
+                # повторы SDK выключены: транзитные сбои (таймаут, 502/504) повторяет _gemini_attempt с паузой,
+                # а 429 на бесплатном ключе — обычно дневной лимит, повтор его только жжёт
                 retry_options=genai_types.HttpRetryOptions(attempts=1),
+                httpx_async_client=_gemini_http(),
                 # регион сервера не пускают к Google — можно ходить через свой прокси или шлюз
                 **({"base_url": config.GEMINI_BASE_URL} if config.GEMINI_BASE_URL else {}),
-                **({"client_args": {"proxy": config.GEMINI_PROXY},
-                    "async_client_args": {"proxy": config.GEMINI_PROXY}} if config.GEMINI_PROXY else {}),
+                **({"client_args": {"proxy": config.GEMINI_PROXY}} if config.GEMINI_PROXY else {}),
             ),
         )
     return _client
+
+
+TRANSIENT_CODES = {408, 500, 502, 504}
+
+
+def is_transient(e: BaseException) -> bool:
+    """Сбой, который обычно проходит сам: таймаут, обрыв соединения, 408/500/502/504 от шлюза Google.
+    Такой запрос стоит повторить с паузой. 429/503/404 и ошибки ключа сюда не входят — их решает фоллбэк."""
+    if isinstance(e, (TimeoutError, asyncio.TimeoutError, httpx.TimeoutException,
+                      httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError)):
+        return True
+    if isinstance(e, httpx.ConnectError):
+        return True
+    if genai_errors is not None and isinstance(e, genai_errors.APIError):
+        return e.code in TRANSIENT_CODES
+    return False
+
+
+def is_timeout(e: BaseException) -> bool:
+    if isinstance(e, (TimeoutError, asyncio.TimeoutError, httpx.TimeoutException)):
+        return True
+    return genai_errors is not None and isinstance(e, genai_errors.APIError) and e.code in (408, 504)
+
+
+def retry_delay(n: int) -> float:
+    """Пауза перед повтором n (0, 1, …): экспонента от GEMINI_RETRY_BACKOFF плюс небольшой разброс."""
+    base = config.GEMINI_RETRY_BACKOFF * (2 ** n)
+    return base + random.uniform(0, base * 0.25) if base > 0 else 0.0
 
 
 _VISION_RE = re.compile(r"^(anthropic/|google/|openai/gpt-|x-ai/grok|gpt-|deepseek-flash$)", re.I)
@@ -370,13 +439,20 @@ def gemini_error_text(e: BaseException, model: str) -> str:
                     "Выбери другую в списке или поправь GEMINI_MODELS / GEMINI_DEEP_MODELS.")
         if code == 403:
             return "Gemini: доступ запрещён (403). Проверь, что для ключа включён Gemini API."
+        if code in (408, 504):
+            return (f"Gemini: Google не успел подготовить ответ «{model}» ({code}, таймаут шлюза). "
+                    "Нажми «Повторить» или выбери более быструю модель.")
         if code and code >= 500:
             return f"Gemini: ошибка на стороне Google ({code}). Попробуй ещё раз чуть позже."
         return f"Gemini: ошибка {code} {status}: {msg[:200]}"
-    if isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout)):
+    if isinstance(e, httpx.ConnectTimeout):
+        return (f"Gemini: не удалось подключиться к Google за {int(config.GEMINI_CONNECT_TIMEOUT)} с — "
+                "сеть или прокси не отвечают. Нажми «Повторить» чуть позже или выбери локальную модель.")
+    if isinstance(e, httpx.ConnectError):
         return "Нет связи с Google Gemini — проверь интернет. Локальные модели Ollama работают офлайн."
-    if isinstance(e, httpx.TimeoutException):
-        return "Gemini слишком долго не отвечает. Попробуй ещё раз или выбери локальную модель."
+    if isinstance(e, (TimeoutError, asyncio.TimeoutError, httpx.TimeoutException)):
+        return (f"Gemini: «{model}» не прислала данных за {int(first_token_timeout(model))} с (таймаут ожидания "
+                "ответа). Нажми «Повторить» или выбери более быструю модель.")
     if isinstance(e, httpx.HTTPError):
         return f"Сетевая ошибка при запросе к Gemini: {e}"
     return f"Gemini: непредвиденная ошибка ({type(e).__name__}: {e})"
@@ -395,8 +471,12 @@ def _blocked_reason(chunk: Any) -> Optional[str]:
 
 async def _gemini_attempt(model: str, system: str, contents: list[Any], temperature: Optional[float],
                           top_p: Optional[float], options: dict[str, Any]) -> AsyncIterator[Event]:
-    """Одна попытка Gemini: ("token", str)… затем ("done", stats) или ("fail", {kind, text})."""
+    """Одна модель Gemini: ("token", str)… затем ("done", stats) или ("fail", {kind, text}).
+    Транзитный сбой (таймаут, обрыв, 502/504) до первого токена — повтор той же модели с паузой
+    (GEMINI_RETRIES раз), о каждом повторе — событие ("status", текст)."""
     no_thinking = False
+    retries = 0
+    _READ_TIMEOUT.set(first_token_timeout(model))
     while True:
         # глубина размышлений — под конкретную модель: сильные думают на GEMINI_THINKING_DEEP
         thinking = None if no_thinking else thinking_for(model, options.get("analysis", False))
@@ -424,13 +504,33 @@ async def _gemini_attempt(model: str, system: str, contents: list[Any], temperat
                     got_text = True
                     yield ("token", text)
         except Exception as e:  # noqa: BLE001 — всё превращаем в понятную ошибку для чата
-            log.warning("Gemini (%s): %s", model, gemini_error_text(e, model))
+            log.warning("Gemini (%s): %s [%s]", model, gemini_error_text(e, model), type(e).__name__)
             # модель не понимает заданную глубину размышлений — та же модель ещё раз, без неё
             if (not got_text and thinking and not no_thinking
                     and getattr(e, "code", None) == 400 and "thinking" in str(getattr(e, "message", "")).lower()):
                 no_thinking = True
                 continue
-            yield ("fail", {"kind": None if got_text else _quota_kind(e), "text": gemini_error_text(e, model)})
+            # таймаут / обрыв / 502 / 504 до первого токена — повторяем ту же модель с паузой
+            if not got_text and is_transient(e) and retries < config.GEMINI_RETRIES:
+                delay = retry_delay(retries)
+                retries += 1
+                what = "не ответила вовремя" if is_timeout(e) else "сбой связи"
+                log.info("Gemini (%s): %s — повтор %d/%d через %.1f с",
+                         model, what, retries, config.GEMINI_RETRIES, delay)
+                yield ("status", f"Gemini «{model}»: {what} — повтор {retries}/{config.GEMINI_RETRIES}…")
+                await asyncio.sleep(delay)
+                continue
+            if got_text:
+                text = gemini_error_text(e, model)
+                if is_transient(e):
+                    text = "Ответ оборвался посреди текста: " + text[0].lower() + text[1:]
+                yield ("fail", {"kind": None, "text": text})
+                return
+            kind = _quota_kind(e) or ("timeout" if is_timeout(e) else None)
+            text = gemini_error_text(e, model)
+            if retries:
+                text += f" Попыток: {retries + 1}."
+            yield ("fail", {"kind": kind, "text": text})
             return
         if not got_text:
             if blocked:
@@ -494,6 +594,8 @@ async def _cloud_stream(model: str, system: str, history: list[dict[str, Any]],
                 value["total_duration"] = int((time.monotonic() - started) * 1e9)
                 yield ("done", value)
                 return
+            elif kind == "status":
+                yield ("status", value)
             elif kind == "fail":
                 fail = value
         reason = fail.get("kind")
@@ -513,6 +615,7 @@ async def _gemini_complete(model: str, system: str, user: str, max_tokens: int,
         return None
     # короткие служебные запросы: «думаем» минимально, но с запасом лимита под размышления
     cfg = _gemini_config(system, temperature=temperature, top_p=0.9, max_tokens=max_tokens + 1024, thinking="LOW")
+    _READ_TIMEOUT.set(config.GEMINI_TIMEOUT)
     for current in gemini_candidates(model):
         try:
             r = await _gemini_client().aio.models.generate_content(model=current, contents=user, config=cfg)

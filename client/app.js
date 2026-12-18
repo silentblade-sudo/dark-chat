@@ -1541,6 +1541,23 @@ async function runStream(url, body, opts) {
           content.className = 'msg-content';
           content.innerHTML = `<div class="msg-error">⚠ ${escapeHtml(ev.message)}</div>`;
           $$('.msg-actions button', botNode).forEach(b => b.classList.add('hidden'));
+          if (ev.user_message_removed) {
+            // сервер убрал вопрос — его можно отправить заново одной кнопкой (таймаут, перегрузка, сеть)
+            const retry = document.createElement('button');
+            retry.type = 'button';
+            retry.className = 'btn btn-outline btn-sm msg-retry';
+            retry.textContent = '↻ Повторить';
+            retry.addEventListener('click', () => {
+              if (state.controller) { toast('Дождись окончания текущего ответа'); return; }
+              botNode.remove();
+              if (el.input.value.trim() === opts.userText.trim()) { el.input.value = ''; autosize(); }
+              if (opts.attachments?.length && state.attachments === opts.attachments) {
+                state.attachments = []; renderAttachList();
+              }
+              runStream(url, body, opts);
+            });
+            $('.msg-error', content).appendChild(retry);
+          }
         }
         toast(ev.message, 'error');
         break;
