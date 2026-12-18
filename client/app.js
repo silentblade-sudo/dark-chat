@@ -1522,7 +1522,7 @@ async function runStream(url, body, opts) {
         toast(ev.message, 'error');
         break;
       case 'model_switch': {
-        info.switches.push(`${ev.from} → ${ev.to}: ${ev.reason}`);
+        info.switches.push(`${ev.from} → ${ev.to}: ${ev.reason}${ev.code ? ` [${ev.code}]` : ''}`);
         info.model = ev.to;
         renderInfo();
         break;

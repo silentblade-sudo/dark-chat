@@ -8,8 +8,10 @@
 """
 from __future__ import annotations
 
+import copy
 import logging
 import re
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
@@ -182,6 +184,7 @@ def record(user: dict[str, Any], chat_id: Optional[str], user_message: str, repl
         if found:
             reason, source = found, "filter"
     try:
+        invalidate()
         return db.add_activity({
             "user_id": user["user_id"], "user_name": user.get("user_name") or "", "role": user["role"],
             "chat_id": chat_id, "user_message": (user_message or "")[:QUOTE_MAX],
@@ -204,11 +207,37 @@ def _clip(text: str, n: int) -> str:
     return text if len(text) <= n else text[:n - 1].rstrip() + "…"
 
 
+# Сводку опрашивает админка (бейдж раз в минуту, журнал) и собирает промпт Командира на каждый ответ.
+# На Firebase каждое чтение журнала — это /activity_logs с limitToLast=3000, поэтому сводку держим несколько секунд;
+# новая запись (record) или «прочитано» (invalidate) сбрасывают её сразу.
+SUMMARY_TTL = 10.0
+ACTIVITY_SCAN = 3000  # сколько последних записей журнала смотрит сводка (как окно чтения Firebase)
+_summary_cache: dict[tuple[int, int], tuple[float, dict[str, Any]]] = {}
+
+
+def invalidate() -> None:
+    _summary_cache.clear()
+
+
 def summary(days: int = 7, recent: int = 5) -> dict[str, Any]:
-    """Новые визиты, непрочитанные инциденты, кто заходил и последние инциденты с цитатами."""
-    window = db.list_activity(since=_since(days), limit=2000)
+    """Новые визиты, непрочитанные инциденты, кто заходил и последние инциденты с цитатами (с кэшем на SUMMARY_TTL)."""
+    key = (days, recent)
+    hit = _summary_cache.get(key)
+    if hit and time.monotonic() - hit[0] < SUMMARY_TTL:
+        return copy.deepcopy(hit[1])
+    data = _build_summary(days, recent)
+    _summary_cache[key] = (time.monotonic(), data)
+    return copy.deepcopy(data)
+
+
+def _build_summary(days: int, recent: int) -> dict[str, Any]:
+    # одно чтение журнала вместо двух: окно за days и открытые инциденты берутся из одного списка
+    # (на Firebase журнал и так ограничен последними 3000 записями — тем же окном, что читалось дважды)
+    entries = db.list_activity(limit=ACTIVITY_SCAN)
+    since = _since(days)
+    window = [e for e in entries if (e["timestamp"] or "") >= since][:2000]
     unreviewed = [e for e in window if not e["reviewed_by_owner"]]
-    open_incidents = db.list_activity(incidents_only=True, unreviewed_only=True, limit=200)
+    open_incidents = [e for e in entries if e["is_incident"] and not e["reviewed_by_owner"]][:200]
     users: dict[str, dict[str, Any]] = {}
     for e in window:  # свежие первыми
         u = users.setdefault(e["user_id"], {"user_id": e["user_id"], "user_name": e["user_name"], "role": e["role"],

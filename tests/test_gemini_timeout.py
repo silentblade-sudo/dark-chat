@@ -246,6 +246,142 @@ class MemoryInPrompt(unittest.TestCase):
         self.assertLessEqual(M._memory_budget(MODEL), int(config.MEMORY_PROMPT_MAX_CHARS / 2.3))
 
 
+def api_error(code, status, message):
+    cls = llm.genai_errors.ServerError if code >= 500 else llm.genai_errors.ClientError
+    return cls(code, {"error": {"code": code, "message": message, "status": status}})
+
+
+class FallbackReasons(unittest.TestCase):
+    """503 (перегрузка у Google) и 429 (наш лимит RPM/RPD) — разные причины, и в журнале, и в метаданных."""
+
+    def setUp(self):
+        if llm.genai_errors is None:
+            self.skipTest("google-genai не установлен")
+        self.saved = (llm._gemini_client, config.GEMINI_API_KEY, llm.cloud_candidates, config.FALLBACK_MAX_MODELS,
+                      config.GEMINI_RETRIES)
+        config.GEMINI_API_KEY = config.GEMINI_API_KEY or "test-key"
+        config.FALLBACK_MAX_MODELS, config.GEMINI_RETRIES = 3, 0
+        llm._exhausted_until.clear()
+
+    def tearDown(self):
+        (llm._gemini_client, config.GEMINI_API_KEY, llm.cloud_candidates, config.FALLBACK_MAX_MODELS,
+         config.GEMINI_RETRIES) = self.saved
+        llm._exhausted_until.clear()
+
+    def test_503_then_429_reasons_and_stop(self):
+        a, b, c = "gemini-a", "gemini-b", "gemini-c"
+        fake = FakeClient([
+            api_error(503, "UNAVAILABLE", "The model is overloaded. Please try again later."),
+            api_error(429, "RESOURCE_EXHAUSTED", "Quota exceeded for metric: generate_content_free_tier_requests, "
+                                                 "limit: 15. Please retry in 37.2s."),
+            FakeStream(["не должна вызываться"]),
+        ])
+        llm._gemini_client = lambda: fake
+        llm.cloud_candidates = lambda m: [a, b, c]
+        with self.assertLogs("dark_chat.llm", level="INFO") as logs:
+            events = run(llm._cloud_stream(a, "sys", [{"role": "user", "content": "q"}], 0.7, 0.9, {}))
+        kinds = [k for k, _ in events]
+        self.assertEqual(kinds, ["switch", "error"])  # после 429 на запасной — сразу ошибка, без третьей модели
+        self.assertEqual(fake.calls, 2)
+        switch = events[0][1]
+        self.assertEqual((switch["from"], switch["to"], switch["code"]), (a, b, "503"))
+        self.assertIn("перегрузка", switch["reason"])
+        self.assertNotIn("лимит", switch["reason"])
+        err = events[1][1]
+        self.assertIn("[код: 429 RPM]", err)
+        self.assertIn("слишком много запросов", err)
+        self.assertNotIn("перегруж", err)
+        text = "\n".join(logs.output)
+        self.assertIn(f"«{a}» не ответила — перегрузка у провайдера [503]", text)
+        self.assertIn(f"«{b}» не ответила — лимит запросов в минуту (RPM) [429 RPM]", text)
+        # квоту b не добиваем мгновенно: модель пропускается на время, названное Google
+        self.assertTrue(llm._is_exhausted(b))
+        until = llm._exhausted_until[b][0]
+        import time as _t
+        self.assertAlmostEqual(until - _t.time(), 37.2, delta=3)
+        self.assertFalse(llm._is_exhausted(a))  # 503 — не наш лимит, модель не блокируем
+
+    def test_first_model_429_still_tries_one_fallback(self):
+        fake = FakeClient([api_error(429, "RESOURCE_EXHAUSTED", "limit: 15. Please retry in 20s."), FakeStream(["ok"])])
+        llm._gemini_client = lambda: fake
+        llm.cloud_candidates = lambda m: ["gemini-a", "gemini-b"]
+        events = run(llm._cloud_stream("gemini-a", "sys", [{"role": "user", "content": "q"}], 0.7, 0.9, {}))
+        self.assertEqual(events[0][1]["code"], "429 RPM")
+        self.assertEqual(events[-1][0], "done")
+
+
+    def test_skipped_model_announced_and_strict_mode_honest(self):
+        llm._mark_exhausted("gemini-a", llm.SWITCH_REASON["minute"], 30)
+        llm.cloud_candidates = lambda m: ["gemini-b", "gemini-a"]  # пропущенная — в конце, как в cloud_candidates
+        fake = FakeClient([FakeStream(["ok"])])
+        llm._gemini_client = lambda: fake
+        events = run(llm._cloud_stream("gemini-a", "sys", [{"role": "user", "content": "q"}], 0.7, 0.9, {}))
+        self.assertEqual(events[0], ("switch", {"from": "gemini-a", "to": "gemini-b",
+                                                "reason": llm.SWITCH_REASON["minute"], "code": "пропуск"}))
+        self.assertTrue(events[-1][1]["fallback"])
+        # «Без замены»: ни подмены модели, ни запроса в ту же квоту
+        fake = FakeClient([FakeStream(["ok"])])
+        llm._gemini_client = lambda: fake
+        events = run(llm._cloud_stream("gemini-a", "sys", [{"role": "user", "content": "q"}], 0.7, 0.9,
+                                       {"strict_model": True}))
+        self.assertEqual([k for k, _ in events], ["error"])
+        self.assertIn("RPM", events[0][1])
+        self.assertEqual(fake.calls, 0)
+
+
+class ActivitySummaryCache(unittest.TestCase):
+    def test_one_read_per_summary_and_cached(self):
+        from server import activity
+        calls = []
+        saved = activity.db.list_activity
+
+        def counting(**kw):
+            calls.append(kw)
+            return []
+
+        activity.db.list_activity = counting
+        activity.invalidate()
+        try:
+            activity.summary(days=7)
+            self.assertEqual(len(calls), 1)  # раньше — два чтения журнала на каждый опрос
+            activity.summary(days=7)
+            self.assertEqual(len(calls), 1)  # повтор в пределах SUMMARY_TTL — из кэша
+            activity.invalidate()
+            activity.summary(days=7)
+            self.assertEqual(len(calls), 2)
+        finally:
+            activity.db.list_activity = saved
+            activity.invalidate()
+
+    def test_firebase_log_read_is_shared(self):
+        from server import firebase_db as F
+        gets = []
+
+        class FakeFb:
+            def get(self, path, **kw):
+                gets.append((path, kw))
+                return {"a0000000001": {"id": 1, "timestamp": "2026-12-19T10:00:00+00:00", "user_id": "u",
+                                        "is_incident": True, "reviewed_by_owner": False}}
+
+            def patch(self, path, data):
+                pass
+
+        saved = F._fb
+        F._fb = lambda: FakeFb()
+        F._drop_activity_cache()
+        try:
+            F.list_activity(limit=100)
+            F.list_activity(incidents_only=True, unreviewed_only=True)
+            self.assertEqual(len(gets), 1)
+            self.assertEqual(gets[0][1].get("limitToLast"), "3000")
+            F.mark_activity_reviewed()
+            F.list_activity()
+            self.assertEqual(len(gets), 2)  # после «прочитано» — свежее чтение
+        finally:
+            F._fb = saved
+            F._drop_activity_cache()
+
+
 class Prompts(unittest.TestCase):
     def test_no_moralizing_rules(self):
         from server import prompts
@@ -311,6 +447,26 @@ class ChatTimeoutSse(Base):
         self.assertEqual(r.status_code, 200)
         self.assertTrue(seen.get("strict_model"))
         self.assertIn("дисклеймер", seen["system"])
+
+    def test_fallback_reason_in_stats_and_log(self):
+        async def switched(model, system, history, **kw):
+            yield ("switch", {"from": "gemini-a", "to": "gemini-b", "reason": "перегрузка у провайдера", "code": "503"})
+            yield ("token", "ок")
+            yield ("done", {"model": "gemini-b", "requested_model": "gemini-a", "fallback": True})
+
+        saved = M.llm.stream_chat
+        M.llm.stream_chat = switched
+        try:
+            with self.assertLogs("dark_chat", level="INFO") as logs:
+                r = self.c.post("/api/chat/stream", json={"message": "вопрос", "model": MODEL}, headers=self.owner)
+        finally:
+            M.llm.stream_chat = saved
+        events = [json.loads(line[5:]) for line in r.text.splitlines() if line.startswith("data:")]
+        done = next(e for e in events if e["type"] == "done")
+        self.assertEqual(done["stats"]["switches"], [{"from": "gemini-a", "to": "gemini-b",
+                                                      "reason": "перегрузка у провайдера", "code": "503"}])
+        self.assertTrue(any("фолбэк: gemini-a→gemini-b (перегрузка у провайдера [503])" in line
+                            for line in logs.output))
 
 
 if __name__ == "__main__":

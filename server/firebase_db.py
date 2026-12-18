@@ -657,10 +657,24 @@ def _akey(i: int) -> str:
     return f"a{int(i):010d}"
 
 
+# Журнал читается тяжёлым запросом (limitToLast=3000). Список и сводка админки приходят парой — один снимок на
+# несколько секунд вместо повторного чтения; запись и «прочитано» сбрасывают его.
+ACTIVITY_CACHE_SECONDS = 5.0
+_activity_cache: dict[str, Any] = {"at": 0.0, "items": None}
+
+
+def _drop_activity_cache() -> None:
+    _activity_cache.update(at=0.0, items=None)
+
+
 def _recent_activity() -> list[dict[str, Any]]:
+    if _activity_cache["items"] is not None and time.monotonic() - _activity_cache["at"] < ACTIVITY_CACHE_SECONDS:
+        return [dict(i) for i in _activity_cache["items"]]
     raw = _dict(_fb().get("activity_logs", orderBy='"$key"', limitToLast=str(ACTIVITY_WINDOW)))
     items = [_fill(v, ACTIVITY_FIELDS) for v in raw.values()]
-    return sorted([i for i in items if i and i["id"] is not None], key=lambda i: int(i["id"]), reverse=True)
+    items = sorted([i for i in items if i and i["id"] is not None], key=lambda i: int(i["id"]), reverse=True)
+    _activity_cache.update(at=time.monotonic(), items=items)
+    return [dict(i) for i in items]
 
 
 def add_activity(entry: dict[str, Any]) -> dict[str, Any]:
@@ -669,6 +683,7 @@ def add_activity(entry: dict[str, Any]) -> dict[str, Any]:
             "id": fb.next_id("activity"), "timestamp": entry.get("timestamp") or now(),
             "is_incident": bool(entry.get("is_incident")), "reviewed_by_owner": False}
     fb.put(f"activity_logs/{_akey(item['id'])}", item)
+    _drop_activity_cache()
     return item
 
 
@@ -695,6 +710,7 @@ def mark_activity_reviewed(ids: Optional[list[int]] = None, incidents_only: bool
             patch[f"{_akey(i['id'])}/reviewed_by_owner"] = True
     if patch:
         _fb().patch("activity_logs", patch)  # одна многопутевая запись
+        _drop_activity_cache()
     return len(patch)
 
 

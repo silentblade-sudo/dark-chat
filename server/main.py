@@ -842,7 +842,9 @@ async def admin_activity(incidents_only: bool = False, user_id: Optional[str] = 
 @app.post("/api/admin/activity/mark-reviewed")
 async def admin_activity_reviewed(body: MarkReviewedIn) -> dict[str, int]:
     _require_owner()
-    return {"marked": db.mark_activity_reviewed(body.ids, body.incidents_only)}
+    marked = db.mark_activity_reviewed(body.ids, body.incidents_only)
+    activity.invalidate()
+    return {"marked": marked}
 
 
 @app.get("/api/admin/activity/summary")
@@ -1522,6 +1524,7 @@ def _stream_reply(session: dict[str, Any], preset: dict[str, Any], model: str, u
         # длительность этапов, секунды — в журнал после ответа
         t_begin = time.monotonic()
         switches: list[str] = []
+        stats_switches: list[dict[str, str]] = []  # причины фолбэка — в метаданные ответа (done.stats)
         stage: dict[str, Optional[float]] = {"context": None, "memory": None, "first_token": None,
                                              "model": None, "save": None}
         try:
@@ -1621,16 +1624,19 @@ def _stream_reply(session: dict[str, Any], preset: dict[str, Any], model: str, u
                     elif kind_ == "switch":
                         # облако: лимит/перегрузка/нет средств — сервер сам перешёл на следующую модель
                         used_model = value["to"]
-                        switches.append(f"{value['from']}→{value['to']} ({value['reason']})")
+                        code = f" [{value['code']}]" if value.get("code") else ""
+                        switches.append(f"{value['from']}→{value['to']} ({value['reason']}{code})")
                         yield _sse({"type": "status", "message":
                                     f"{value['from']}: {value['reason']} — переключаюсь на {value['to']}…"})
+                        stats_switches.append({"from": value["from"], "to": value["to"],
+                                               "reason": value["reason"], "code": value.get("code", "")})
                         yield _sse({"type": "model_switch", **value})
                     elif kind_ == "status":
                         # повтор после таймаута — ожидание первого токена начинается заново
                         started = loop.time()
                         yield _sse({"type": "status", "message": value})
                     elif kind_ == "done":
-                        stats = value
+                        stats = {**value, "switches": stats_switches} if stats_switches else value
                     elif kind_ == "error":
                         error = value
                     elif kind_ == "end":

@@ -264,12 +264,32 @@ def _quota_kind(e: BaseException) -> Optional[str]:
     return None
 
 
-SWITCH_REASON = {"day": "дневной лимит исчерпан", "plan": "нет доступа на бесплатном тарифе ключа",
-                 "minute": "лимит запросов в минуту", "busy": "модель перегружена у провайдера",
+# Причины переключения — раздельно: 503 (перегрузка у провайдера) ≠ 429 (наш лимит запросов, RPM/RPD)
+SWITCH_REASON = {"day": "дневной лимит запросов исчерпан (RPD)", "plan": "нет доступа на бесплатном тарифе ключа",
+                 "minute": "лимит запросов в минуту (RPM)", "busy": "перегрузка у провайдера",
                  "missing": "модель недоступна этому ключу", "balance": "на счёте провайдера нет средств",
                  "blocked": "сработал фильтр безопасности", "timeout": "не ответила вовремя (таймаут)"}
+# код причины — в журнал, метаданные и текст ошибки
+REASON_CODE = {"day": "429 RPD", "plan": "429 лимит 0", "minute": "429 RPM", "busy": "503",
+               "missing": "404", "balance": "402", "blocked": "фильтр", "timeout": "таймаут"}
+QUOTA_KINDS = {"day", "plan", "minute"}  # 429: упёрлись в собственную квоту
 # какие причины запоминаем, чтобы не тратить запрос на заведомо недоступную модель (секунды; None — до сброса квот)
-SKIP_FOR = {"day": None, "plan": None, "missing": None, "balance": 3600.0}
+# minute: на время, которое назвал Google («retry in 37s»), иначе на минуту — без мгновенного добива той же квоты
+SKIP_FOR = {"day": None, "plan": None, "missing": None, "balance": 3600.0, "minute": 60.0}
+
+
+def retry_after(e: BaseException) -> Optional[float]:
+    """Через сколько секунд Google разрешает повтор после 429 (RetryInfo.retryDelay или «retry in 37.2s»)."""
+    for raw in (str(getattr(e, "details", "") or ""), str(getattr(e, "message", "") or ""), str(e)):
+        m = re.search(r"retry(?:Delay)?['\"]?\s*(?:in|:)\s*['\"]?(\d+(?:\.\d+)?)\s*s", raw, re.I)
+        if m:
+            return min(3600.0, max(1.0, float(m.group(1))))
+    return None
+
+
+def reason_label(kind: str) -> str:
+    code = REASON_CODE.get(kind)
+    return f"{SWITCH_REASON.get(kind, kind)}{f' [{code}]' if code else ''}"
 
 
 # ───────────────────────── Gemini ─────────────────────────
@@ -530,7 +550,7 @@ async def _gemini_attempt(model: str, system: str, contents: list[Any], temperat
             text = gemini_error_text(e, model)
             if retries:
                 text += f" Попыток: {retries + 1}."
-            yield ("fail", {"kind": kind, "text": text})
+            yield ("fail", {"kind": kind, "text": text, "retry_after": retry_after(e) if kind == "minute" else None})
             return
         if not got_text:
             if blocked:
@@ -574,8 +594,18 @@ async def _cloud_stream(model: str, system: str, history: list[dict[str, Any]],
                         "(и установи пакет: pip install google-genai).")
         return
     # «только выбранная модель» (переключатель в чате) или FALLBACK_MAX_MODELS — сколько запасных можно пробовать
-    limit = 0 if options.get("strict_model") else config.FALLBACK_MAX_MODELS
-    candidates = cloud_candidates(model)[:1 + limit]
+    strict = bool(options.get("strict_model"))
+    skipped = unavailable_reason(model)  # выбранная модель недавно упёрлась в лимит — её пропускают
+    if strict:
+        if skipped:  # «Без замены»: не добиваем ту же квоту и не подменяем модель — сразу причина
+            yield ("error", f"«{model}» сейчас пропускается: {skipped}. Включён режим «Без замены» — "
+                            "подожди или выбери другую модель.")
+            return
+        candidates = [model]
+    else:
+        candidates = cloud_candidates(model)[:1 + config.FALLBACK_MAX_MODELS]
+        if skipped and candidates and candidates[0] != model:
+            yield ("switch", {"from": model, "to": candidates[0], "reason": skipped, "code": "пропуск"})
     started = time.monotonic()
     gemini_contents: Optional[list[Any]] = None
     for idx, current in enumerate(candidates):
@@ -604,14 +634,24 @@ async def _cloud_stream(model: str, system: str, history: list[dict[str, Any]],
                 fail = value
         reason = fail.get("kind")
         if reason in SKIP_FOR:
-            _mark_exhausted(current, SWITCH_REASON[reason], SKIP_FOR[reason])
-        nxt = candidates[idx + 1] if idx + 1 < len(candidates) else None
+            _mark_exhausted(current, SWITCH_REASON[reason], fail.get("retry_after") or SKIP_FOR[reason])
+        if reason:
+            log.info("%s: «%s» не ответила — %s", provider_label(current), current, reason_label(reason))
+        nxt = next((m for m in candidates[idx + 1:] if not _is_exhausted(m)), None)
         if reason == "timeout" and not config.ALLOW_FALLBACK_ON_TIMEOUT:
             nxt = None  # медленная модель — не перебираем остальные молча, отдаём ошибку с «Повторить»
-        if reason and not got_text and nxt and not _is_exhausted(nxt):
-            yield ("switch", {"from": current, "to": nxt, "reason": SWITCH_REASON.get(reason, reason)})
+        if reason in QUOTA_KINDS and idx > 0:
+            nxt = None  # запасная тоже упёрлась в лимит (429) — дальше только жечь квоту; сразу понятная ошибка
+        if reason and not got_text and nxt:
+            yield ("switch", {"from": current, "to": nxt, "reason": SWITCH_REASON.get(reason, reason),
+                              "code": REASON_CODE.get(reason, "")})
             continue
-        yield ("error", fail["text"])
+        text = fail["text"]
+        if reason in REASON_CODE and not got_text:
+            text += f" [код: {REASON_CODE[reason]}]"
+            if reason in QUOTA_KINDS and idx > 0:
+                text += f" Запасная модель тоже упёрлась в лимит — попробуй через минуту."
+        yield ("error", text)
         return
 
 
